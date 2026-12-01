@@ -68,3 +68,33 @@ echo "### 8) 跟随引用（follow）：跟随管理员认可的兼容别名"
 FOLLOW=$(curl -s -X POST "$BASE/references" -H 'Content-Type: application/json' \
   -d '{"mode":"follow","chapter_id":"ch-y"}' | python3 -I -c "import sys,json;print(json.load(sys.stdin)['id'])")
 curl -s "$BASE/references/$FOLLOW" | j
+
+echo "### 9) 协作校订：启用章节，当前正文成为首版"
+REV=$(curl -s -X POST "$BASE/chapters/ch-x/collaboration" -H 'Content-Type: application/json' \
+  -d '{"enabled_by":"editor"}' | python3 -I -c "import sys,json;print(json.load(sys.stdin)['current_revision_id'])")
+echo "首版版本: $REV"
+curl -s "$BASE/chapters/ch-x/revisions/$REV" | j
+
+echo "### 10) 一次校订：替换区间 + 插入（码点、左闭右开），生成新版本"
+curl -s -X POST "$BASE/chapters/ch-x/edits" -H 'Content-Type: application/json' \
+  -d "{\"base_revision\":\"$REV\",\"author\":\"alice\",\"ops\":[{\"start\":0,\"end\":1,\"text\":\"Xy\"}]}" | j
+
+echo "### 11) 旧稿上的另一处改动落到当前原文；与已接纳改动相交则整批拒绝"
+curl -s -w "[HTTP %{http_code}]\n" -X POST "$BASE/chapters/ch-x/edits" \
+  -H 'Content-Type: application/json' \
+  -d "{\"base_revision\":\"$REV\",\"ops\":[{\"start\":0,\"end\":1,\"text\":\"Z\"}]}" | j || true
+
+echo "### 12) 译员提交 + 审稿人通过 + 读者按语言取有效译段"
+TR=$(curl -s -X POST "$BASE/chapters/ch-x/translations" -H 'Content-Type: application/json' \
+  -d "{\"language\":\"fr\",\"text\":\"corps\",\"start\":1,\"end\":3,\"revision_id\":\"$REV\"}" \
+  | python3 -I -c "import sys,json;print(json.load(sys.stdin)['translation_id'])")
+curl -s -X POST "$BASE/chapters/ch-x/translations/$TR/approve" \
+  -H 'Content-Type: application/json' -d '{"reviewer":"reviewer-1"}' >/dev/null
+curl -s "$BASE/chapters/ch-x/read?language=fr" | j
+
+echo "### 13) 插入落在译段内部 -> 译段过期，读者不再看到"
+CUR=$(curl -s "$BASE/chapters/ch-x/revisions" | python3 -I -c "import sys,json;print(json.load(sys.stdin)['current_revision_id'])")
+curl -s -X POST "$BASE/chapters/ch-x/edits" -H 'Content-Type: application/json' \
+  -d "{\"base_revision\":\"$CUR\",\"ops\":[{\"start\":3,\"end\":3,\"text\":\"!\"}]}" >/dev/null
+curl -s "$BASE/chapters/ch-x/translations?language=fr" | j
+curl -s "$BASE/chapters/ch-x/read?language=fr" | j

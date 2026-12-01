@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .store import (
     ManualError,
+    NotFoundError,
     Store,
 )
 
@@ -182,10 +183,98 @@ class ManualHTTPRequestHandler(BaseHTTPRequestHandler):
             ref_id, reason=body.get("reason", "")))
 
 
+    # ------------------------------------------------------------------
+    # 协作校订
+    # ------------------------------------------------------------------
+
+    def handle_enable_collaboration(self, chapter_id: str) -> None:
+        body = self._read_json()
+        result = self.store.enable_collaboration(
+            chapter_id, enabled_by=body.get("enabled_by", ""))
+        self._send_json(200, result)
+
+    def handle_get_collaboration(self, chapter_id: str) -> None:
+        self._send_json(200, self.store.get_collaboration(chapter_id))
+
+    def handle_list_revisions(self, chapter_id: str) -> None:
+        self._send_json(200, self.store.list_revisions(chapter_id))
+
+    def handle_get_revision(self, chapter_id: str,
+                            revision_id: str) -> None:
+        self._send_json(200,
+                        self.store.get_revision(chapter_id, revision_id))
+
+    def handle_submit_edit(self, chapter_id: str) -> None:
+        body = self._read_json()
+        result = self.store.submit_edit(
+            chapter_id,
+            base_revision=_require(body, "base_revision"),
+            ops=_require(body, "ops"),
+            author=body.get("author", ""),
+        )
+        self._send_json(201, result)
+
+    def handle_submit_translation(self, chapter_id: str) -> None:
+        body = self._read_json()
+        result = self.store.submit_translation(
+            chapter_id,
+            language=_require(body, "language"),
+            text=_require(body, "text"),
+            start=_int_field(body, "start"),
+            end=_int_field(body, "end"),
+            revision_id=body.get("revision_id"),
+            translator=body.get("translator", ""),
+        )
+        self._send_json(201, result)
+
+    def handle_list_translations(self, chapter_id: str) -> None:
+        query = parse_qs(urlparse(self.path).query)
+        language = (query.get("language") or [None])[0]
+        status = (query.get("status") or [None])[0]
+        self._send_json(200, self.store.list_translations(
+            chapter_id, language=language, status=status))
+
+    def handle_get_translation(self, chapter_id: str,
+                               translation_id: str) -> None:
+        self._send_json(200, self.store.get_translation(
+            chapter_id, translation_id))
+
+    def handle_approve_translation(self, chapter_id: str,
+                                   translation_id: str) -> None:
+        body = self._read_json()
+        result = self.store.approve_translation(
+            chapter_id, translation_id,
+            reviewer=body.get("reviewer", ""),
+            supersedes=body.get("supersedes"))
+        self._send_json(200, result)
+
+    def handle_reject_translation(self, chapter_id: str,
+                                  translation_id: str) -> None:
+        body = self._read_json()
+        result = self.store.reject_translation(
+            chapter_id, translation_id,
+            reviewer=body.get("reviewer", ""),
+            reason=body.get("reason", ""))
+        self._send_json(200, result)
+
+    def handle_read_chapter(self, chapter_id: str) -> None:
+        query = parse_qs(urlparse(self.path).query)
+        language = (query.get("language") or [None])[0]
+        self._send_json(200, self.store.read_chapter(
+            chapter_id, language=language))
+
+
 def _require(body: dict[str, Any], key: str) -> Any:
     if key not in body or body[key] in (None, "", []):
         raise ManualError(f"缺少必填字段 {key}", code="missing_field")
     return body[key]
+
+
+def _int_field(body: dict[str, Any], key: str) -> int:
+    value = body.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ManualError(f"字段 {key} 必须是整数", code="invalid_field")
+    return value
 
 
 def _match(pattern: str, path: str) -> Optional[dict[str, str]]:
@@ -214,6 +303,18 @@ ROUTES: dict[str, dict[str, Callable[..., None]]] = {
             ManualHTTPRequestHandler.handle_resolve_legacy,
         "/references/{ref_id}":
             ManualHTTPRequestHandler.handle_resolve_reference,
+        "/chapters/{chapter_id}/collaboration":
+            ManualHTTPRequestHandler.handle_get_collaboration,
+        "/chapters/{chapter_id}/revisions":
+            ManualHTTPRequestHandler.handle_list_revisions,
+        "/chapters/{chapter_id}/revisions/{revision_id}":
+            ManualHTTPRequestHandler.handle_get_revision,
+        "/chapters/{chapter_id}/translations":
+            ManualHTTPRequestHandler.handle_list_translations,
+        "/chapters/{chapter_id}/translations/{translation_id}":
+            ManualHTTPRequestHandler.handle_get_translation,
+        "/chapters/{chapter_id}/read":
+            ManualHTTPRequestHandler.handle_read_chapter,
     },
     "POST": {
         "/chapters": ManualHTTPRequestHandler.handle_create_chapter,
@@ -228,6 +329,16 @@ ROUTES: dict[str, dict[str, Callable[..., None]]] = {
         "/references": ManualHTTPRequestHandler.handle_register_reference,
         "/references/{ref_id}/revoke":
             ManualHTTPRequestHandler.handle_revoke_reference,
+        "/chapters/{chapter_id}/collaboration":
+            ManualHTTPRequestHandler.handle_enable_collaboration,
+        "/chapters/{chapter_id}/edits":
+            ManualHTTPRequestHandler.handle_submit_edit,
+        "/chapters/{chapter_id}/translations":
+            ManualHTTPRequestHandler.handle_submit_translation,
+        "/chapters/{chapter_id}/translations/{translation_id}/approve":
+            ManualHTTPRequestHandler.handle_approve_translation,
+        "/chapters/{chapter_id}/translations/{translation_id}/reject":
+            ManualHTTPRequestHandler.handle_reject_translation,
     },
     "DELETE": {
         "/manuscripts/{legacy_id}":
@@ -239,11 +350,17 @@ ROUTES: dict[str, dict[str, Callable[..., None]]] = {
 
 
 def build_server(host: str = "127.0.0.1", port: int = 8080,
-                 store: Optional[Store] = None
+                 store: Optional[Store] = None,
+                 persist_path: Optional[str] = None
                  ) -> ThreadingHTTPServer:
     handler = ManualHTTPRequestHandler
-    handler.store = store or Store()
+    store = store or Store()
+    if persist_path:
+        store.set_persist_path(persist_path)
+        store.load()
+    handler.store = store
     httpd = ThreadingHTTPServer((host, port), handler)
+    httpd.manual_store = store  # type: ignore[attr-defined]
     return httpd
 
 
@@ -253,9 +370,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="旧手册拆分兼容别名 HTTP 服务")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--data", default=None,
+                        help="JSON 状态文件；省略则不持久化")
     args = parser.parse_args()
 
-    httpd = build_server(args.host, args.port)
+    httpd = build_server(args.host, args.port, persist_path=args.data)
     print(f"manual-split 服务监听 http://{args.host}:{args.port}", flush=True)
     try:
         httpd.serve_forever()

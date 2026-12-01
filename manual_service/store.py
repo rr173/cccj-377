@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -201,8 +203,290 @@ class Reference:
         }
 
 
+@dataclass
+class EditOp:
+    """一次「把原文区间替换为指定文本」的改动。
+
+    坐标以 Unicode 码点计（Python 字符串下标即码点），从零开始，左闭右开。
+    ``start == end`` 表示插入，插在 ``start`` 这个码点位置之前。
+    """
+
+    start: int
+    end: int
+    text: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"start": self.start, "end": self.end, "text": self.text}
+
+
+@dataclass
+class EditRevision:
+    """章节的一个原文版本。
+
+    ``ops`` 是相对 ``parent`` 的改动，``parent=None`` 表示该版本的正文由
+    章节启用校订那一刻的正文（``base_content``）直接构成。
+
+    ``applied`` 记录每批改动**获准时**在父版本中实际覆盖的区间
+    ``[start, end)`` 与插入的新文本长度 ``new_len``；后续冲突判定一律以
+    这些实际范围为准，事后把正文改回去也不会消除已经发生过的冲突。
+    """
+
+    id: str
+    chapter_id: str
+    number: int
+    parent: Optional[str]
+    ops: list[EditOp]
+    content: str
+    applied: list[dict[str, int]] = field(default_factory=list)
+    created_at: str = field(default_factory=_now)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "revision_id": self.id,
+            "chapter_id": self.chapter_id,
+            "number": self.number,
+            "parent": self.parent,
+            "ops": [op.to_dict() for op in self.ops],
+            "applied": [dict(span) for span in self.applied],
+            "chars": len(self.content),
+            "created_at": self.created_at,
+        }
+
+
+@dataclass
+class Translation:
+    """一段译文，绑定提交时的原文版本与区间。"""
+
+    id: str
+    chapter_id: str
+    language: str
+    revision_id: str
+    start: int
+    end: int
+    source_text: str
+    text: str
+    status: str = "pending"  # pending | approved | rejected | superseded | stale
+    translator: str = ""
+    created_at: str = field(default_factory=_now)
+    decided_at: Optional[str] = None
+    reviewed_by: str = ""
+    note: str = ""
+    superseded_by: Optional[str] = None
+    superseded_at: Optional[str] = None
+    stale_reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "translation_id": self.id,
+            "chapter_id": self.chapter_id,
+            "language": self.language,
+            "revision_id": self.revision_id,
+            "start": self.start,
+            "end": self.end,
+            "source_text": self.source_text,
+            "text": self.text,
+            "status": self.status,
+            "translator": self.translator,
+            "created_at": self.created_at,
+            "decided_at": self.decided_at,
+            "reviewed_by": self.reviewed_by,
+            "note": self.note,
+            "superseded_by": self.superseded_by,
+            "superseded_at": self.superseded_at,
+            "stale_reason": self.stale_reason,
+        }
+
+
+@dataclass
+class Collaboration:
+    """章节的校订开关状态与版本指针。"""
+
+    chapter_id: str
+    enabled_at: str
+    base_content: str
+    current_revision_id: Optional[str] = None
+    enabled_by: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "chapter_id": self.chapter_id,
+            "enabled": True,
+            "enabled_at": self.enabled_at,
+            "enabled_by": self.enabled_by,
+            "base_content": self.base_content,
+            "current_revision_id": self.current_revision_id,
+        }
+
+
 _VALID_ALIAS_KINDS = {"mainline", "migration"}
 _VALID_REF_MODES = {"pinned", "follow"}
+
+# 非终态：仍可被审核（通过 / 驳回 / 被替代 / 因源文改动过期）
+# 仍在正文区间上生效、参与重叠约束的状态
+_LIVE_TRANSLATION_STATES = {"pending", "approved"}
+
+_STATUS_ALIASES = {
+    "pending": "pending",
+    "awaiting_review": "pending",
+    "待审": "pending",
+    "approved": "approved",
+    "passed": "approved",
+    "已通过": "approved",
+    "rejected": "rejected",
+    "驳回": "rejected",
+    "superseded": "superseded",
+    "被替代": "superseded",
+    "stale": "stale",
+    "expired": "stale",
+    "过期": "stale",
+}
+
+
+# ---------------------------------------------------------------------------
+# 纯函数：改动落位与冲突判定
+# ---------------------------------------------------------------------------
+
+
+def _normalise_ops(ops: list[Any]) -> list[EditOp]:
+    normalised: list[EditOp] = []
+    for raw in ops:
+        if isinstance(raw, EditOp):
+            op = raw
+        elif isinstance(raw, dict):
+            start = raw.get("start")
+            end = raw.get("end")
+            text = raw.get("text", "")
+            if (isinstance(start, bool) or isinstance(end, bool)
+                    or not isinstance(start, int) or not isinstance(end, int)):
+                raise ManualError("每个改动都需要整数 start 与 end",
+                                  code="invalid_op")
+            if not isinstance(text, str):
+                raise ManualError("改动的 text 必须是字符串",
+                                  code="invalid_op")
+            op = EditOp(start=start, end=end, text=text)
+        else:
+            raise ManualError("改动必须是 {start, end, text} 对象",
+                              code="invalid_op")
+        if op.start < 0 or op.end < op.start:
+            raise ManualError(
+                f"非法区间 [{op.start}, {op.end})：坐标不得为负且左端不大于右端",
+                code="invalid_op")
+        normalised.append(op)
+    return normalised
+
+
+def _sort_ops(ops: list[EditOp]) -> list[EditOp]:
+    """稳定排序，记录同一位置的原始次序（同一位置只能有一次插入）。"""
+    return sorted(ops, key=lambda op: (op.start, op.end))
+
+
+def _check_within(ops: list[EditOp], limit: int,
+                  reason: str = "out_of_range") -> None:
+    for op in ops:
+        if op.end > limit:
+            raise ManualError(
+                f"区间 [{op.start}, {op.end}) 超出正文长度 {limit}",
+                code=reason)
+
+
+def _conflicts_within(ops: list[EditOp]) -> None:
+    """同一批改动必须互不冲突（由调用方保证 ops 已排序）。
+
+    冲突定义：
+      - 两个替换区间相交（区间半开，只有在端点相接时才不相交）；
+      - 插入点落在另一改动的替换区间内（含端点）；
+      - 两次插入落在同一点。
+    插入与插入之间、插入与端点相接的替换之间不冲突。
+    """
+    for i in range(len(ops)):
+        a = ops[i]
+        for j in range(i + 1, len(ops)):
+            b = ops[j]
+            if a.end == a.start and b.end == b.start:
+                if a.start == b.start:
+                    raise ConflictError(
+                        f"两次改动在同一位置 {a.start} 插入，互相冲突",
+                        code="edit_conflict",
+                        details={"conflict_reason": "duplicate_insertion",
+                                 "point": a.start})
+                continue
+            if a.end > a.start and b.end > b.start:
+                if max(a.start, b.start) < min(a.end, b.end):
+                    raise ConflictError(
+                        f"替换区间 [{a.start}, {a.end}) 与 "
+                        f"[{b.start}, {b.end}) 相交",
+                        code="edit_conflict",
+                        details={"conflict_reason": "overlapping_replacements",
+                                 "first": a.to_dict(), "second": b.to_dict()})
+                continue
+            insert, repl = (a, b) if a.end == a.start else (b, a)
+            if repl.start <= insert.start <= repl.end:
+                raise ConflictError(
+                    f"插入点 {insert.start} 落在替换区间 "
+                    f"[{repl.start}, {repl.end}) 内",
+                    code="edit_conflict",
+                    details={"conflict_reason": "insertion_inside_replacement",
+                             "point": insert.start, "replacement": repl.to_dict()})
+
+
+def apply_ops(text: str,
+              ops: list[EditOp]) -> tuple[str, list[tuple[int, int, int]]]:
+    """把 ``ops`` 应用到 ``text``。
+
+    返回新正文与每个改动的 ``(start, end, new_len)``：``start/end`` 是该改动
+    在原正文中**实际**覆盖的区间，``new_len`` 是替换文本的码点数。
+    """
+    ordered = _sort_ops(ops)
+    _check_within(ordered, len(text))
+    _conflicts_within(ordered)
+    pieces: list[str] = []
+    cursor = 0
+    applied: list[tuple[int, int, int]] = []
+    for op in ordered:
+        pieces.append(text[cursor:op.start])
+        pieces.append(op.text)
+        applied.append((op.start, op.end, len(op.text)))
+        cursor = op.end
+    pieces.append(text[cursor:])
+    return "".join(pieces), applied
+
+
+def _map_insertion(point: int,
+                   spans: list[tuple[int, int, int]]) -> tuple[int, bool]:
+    """把旧正文里的插入点映射到新正文。
+
+    插入点严格落在某次替换区间内部 -> 该插入已被覆盖（返回 False）；
+    与替换区间端点重合 -> 保留并调整位置。
+    ``spans`` 为 (start, end, new_len)，即改动在旧正文里的实际范围与新文本长度。
+    """
+    delta = 0
+    for start, end, new_len in spans:
+        if start < point < end:
+            return 0, False
+        if end <= point:
+            delta += new_len - (end - start)
+    return point + delta, True
+
+
+def _map_segment(begin: int,
+                 end: int,
+                 spans: list[tuple[int, int, int]]) -> Optional[tuple[int, int]]:
+    """把旧正文里的片段 [begin, end) 映射到新正文。
+
+    替换区间与片段相交 -> 片段失效（返回 None）；落在片段内部的插入
+    同样使片段失效；仅在片段外或边界上的插入只调整位置、不改变片段长度。
+    """
+    for start, stop, _ in spans:
+        if start < stop:  # 替换：半开区间相交
+            if max(begin, start) < min(end, stop):
+                return None
+        elif begin < start < end:  # 插入落在片段内部
+            return None
+    delta = 0
+    for start, stop, new_len in spans:
+        if stop <= begin:
+            delta += new_len - (stop - start)
+    return begin + delta, end + delta
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +543,16 @@ class Store:
         self.manuscripts: dict[str, Manuscript] = {}
         self.references: dict[str, Reference] = {}
         self.groups: list[dict[str, Any]] = []
+        # ----- 协作校订 -----
+        self.collaborations: dict[str, Collaboration] = {}  # chapter_id ->
+        # chapter_id -> revision_id -> 版本
+        self.revisions: dict[str, dict[str, EditRevision]] = {}
+        # chapter_id -> 按创建顺序排列的版本 id
+        self.revision_order: dict[str, list[str]] = {}
+        self.translations: dict[str, Translation] = {}
+        # chapter_id -> language -> translation_id 集合
+        self.translations_by_chapter: dict[str, dict[str, set[str]]] = {}
+        self._persist_path: Optional[str] = None
 
     # ----- 章节 -----------------------------------------------------------
 
@@ -271,6 +565,7 @@ class Store:
             chapter = Chapter(id=chapter_id, title=title,
                               product_line=product_line, content=content)
             self.chapters[chapter_id] = chapter
+            self._persist_locked()
             return chapter.to_dict()
 
     def get_chapter(self, chapter_id: str) -> Chapter:
@@ -284,6 +579,7 @@ class Store:
         with self._lock:
             chapter = self.get_chapter(chapter_id)
             chapter.retired = True
+            self._persist_locked()
             return chapter.to_dict()
 
     # ----- 旧稿件 ---------------------------------------------------------
@@ -297,6 +593,7 @@ class Store:
             manuscript = Manuscript(legacy_id=legacy_id, title=title,
                                     content=content)
             self.manuscripts[legacy_id] = manuscript
+            self._persist_locked()
             return manuscript.to_dict()
 
     def delete_manuscript(self, legacy_id: str) -> dict[str, Any]:
@@ -306,6 +603,7 @@ class Store:
             if not manuscript.deleted:
                 manuscript.deleted = True
                 manuscript.deleted_at = _now()
+                self._persist_locked()
             return manuscript.to_dict()
 
     def revoke_manuscript(self, legacy_id: str,
@@ -316,6 +614,7 @@ class Store:
             manuscript.revoked = True
             manuscript.revoked_at = _now()
             manuscript.revoke_reason = reason or "作者撤权"
+            self._persist_locked()
             return manuscript.to_dict()
 
     def _require_manuscript(self, legacy_id: str) -> Manuscript:
@@ -342,6 +641,7 @@ class Store:
                     seen.add(cid)
                     ordered.append(cid)
             self.split_candidates[legacy_id] = ordered
+            self._persist_locked()
             return {
                 "legacy_id": legacy_id,
                 "candidate_chapter_ids": ordered,
@@ -407,6 +707,7 @@ class Store:
                     "target": target, "kind": kind, "note": note,
                     "proposed_at": _now(),
                 }
+            self._persist_locked()
             return (existing.to_dict() if existing else proposal.to_dict())
 
     def approve_alias(self, alias_name: str) -> dict[str, Any]:
@@ -451,6 +752,7 @@ class Store:
             alias.approved = True
             alias.approved_at = _now()
             alias.pending_proposal = None
+            self._persist_locked()
             return alias.to_dict()
 
     def apply_alias_group(self, entries: list[dict[str, Any]]) -> dict[str, Any]:
@@ -520,6 +822,7 @@ class Store:
                 "entries": applied,
             }
             self.groups.append(record)
+            self._persist_locked()
             return record
 
     def list_aliases(self) -> list[dict[str, Any]]:
@@ -655,6 +958,7 @@ class Store:
                     code="missing_reference_target")
 
             self.references[ref_id] = ref
+            self._persist_locked()
             return ref.to_dict()
 
     def _snapshot_from_chapter(self, chapter: Chapter) -> dict[str, Any]:
@@ -793,4 +1097,683 @@ class Store:
             ref.revoked = True
             ref.revoked_at = _now()
             ref.revoke_reason = reason or "权利人撤权"
+            self._persist_locked()
             return ref.to_dict()
+
+    # ==================================================================
+    # 协作校订：版本、改动落位与冲突
+    # ==================================================================
+    #
+    # 每个版本是不可变的原文快照，``parent`` + ``ops`` 记录它相对父版本
+    # 做了什么。``applied`` 记录这批改动**获准时**在父版本中实际覆盖的
+    # 区间与替换文本长度；冲突判定只看这些历史区间，正文事后改回也不会
+    # 让一次已经发生的冲突消失。
+
+    def _require_collaboration(self, chapter_id: str) -> Collaboration:
+        collab = self.collaborations.get(chapter_id)
+        if collab is not None:
+            return collab
+        if chapter_id not in self.chapters:
+            raise NotFoundError(f"章节 {chapter_id} 不存在")
+        raise ManualError(
+            f"章节 {chapter_id} 尚未启用协作校订",
+            code="collaboration_disabled", http_status=404)
+
+    def _get_revision_locked(self, chapter_id: str,
+                             revision_id: str) -> EditRevision:
+        revision = self.revisions.get(chapter_id, {}).get(revision_id)
+        if revision is None:
+            raise NotFoundError(
+                f"章节 {chapter_id} 没有版本 {revision_id}")
+        return revision
+
+    def enable_collaboration(self, chapter_id: str,
+                             enabled_by: str = "") -> dict[str, Any]:
+        """从章节当前正文启用校订，并把它作为第一版。"""
+        with self._lock:
+            chapter = self.get_chapter(chapter_id)
+            existing = self.collaborations.get(chapter_id)
+            if existing is not None:
+                current = self._get_revision_locked(
+                    chapter_id, existing.current_revision_id or "")
+                return {**existing.to_dict(),
+                        "already_enabled": True,
+                        "current_revision": {**current.to_dict(),
+                                             "content": current.content},
+                        "chapter_content": chapter.content}
+
+            collab = Collaboration(chapter_id=chapter_id, enabled_at=_now(),
+                                   base_content=chapter.content,
+                                   enabled_by=enabled_by)
+            revision = EditRevision(
+                id=_new_id("rev"), chapter_id=chapter_id, number=1,
+                parent=None, ops=[], content=chapter.content)
+            self.collaborations[chapter_id] = collab
+            self.revisions.setdefault(chapter_id, {})[revision.id] = revision
+            self.revision_order.setdefault(chapter_id, []).append(revision.id)
+            collab.current_revision_id = revision.id
+            self._persist_locked()
+            return {**collab.to_dict(),
+                    "already_enabled": False,
+                    "current_revision": {**revision.to_dict(),
+                                         "content": revision.content},
+                    "chapter_content": chapter.content}
+
+    def get_collaboration(self, chapter_id: str) -> dict[str, Any]:
+        with self._lock:
+            collab = self._require_collaboration(chapter_id)
+            current = self._get_revision_locked(
+                chapter_id, collab.current_revision_id or "")
+            return {
+                **collab.to_dict(),
+                "chapter_content": self.chapters[chapter_id].content,
+                "current_revision": current.to_dict(),
+                "revisions": self._revision_summaries_locked(chapter_id),
+            }
+
+    def list_revisions(self, chapter_id: str) -> dict[str, Any]:
+        with self._lock:
+            collab = self._require_collaboration(chapter_id)
+            return {
+                "chapter_id": chapter_id,
+                "current_revision_id": collab.current_revision_id,
+                "revisions": self._revision_summaries_locked(chapter_id),
+            }
+
+    def _revision_summaries_locked(self, chapter_id: str) -> list[dict[str, Any]]:
+        return [
+            self.revisions[chapter_id][rid].to_dict()
+            for rid in self.revision_order.get(chapter_id, [])
+            if rid in self.revisions.get(chapter_id, {})
+        ]
+
+    def get_revision(self, chapter_id: str,
+                     revision_id: str) -> dict[str, Any]:
+        """按版本读取原文，包括启用校订那一刻的首版。"""
+        with self._lock:
+            collab = self._require_collaboration(chapter_id)
+            revision = self._get_revision_locked(chapter_id, revision_id)
+            return {
+                **revision.to_dict(),
+                "content": revision.content,
+                "current": collab.current_revision_id == revision.id,
+            }
+
+    # ----- 改动落位 -------------------------------------------------------
+
+    @staticmethod
+    def _ops_in_parent(revision: EditRevision) -> list[tuple[int, int, int]]:
+        """版本相对父版本的实际改动范围：(start, end, new_len)。"""
+        return [(s["start"], s["end"], s["new_len"]) for s in revision.applied]
+
+    @staticmethod
+    def _op_conflicts(op: EditOp, spans: list[tuple[int, int, int]]) -> Optional[str]:
+        """同批/跨版本改动之间的冲突判定（插入端点也算落入替换范围）。"""
+        for start, end, _ in spans:
+            if op.start == op.end:  # 插入
+                if start == end:
+                    if op.start == start:
+                        return "duplicate_insertion"
+                elif start <= op.start <= end:
+                    return "insertion_inside_replacement"
+            else:  # 替换
+                if start < end and max(op.start, start) < min(op.end, end):
+                    return "overlapping_replacements"
+                if start == end and op.start <= start <= op.end:
+                    return "insertion_inside_replacement"
+        return None
+
+    def _chain_locked(self, chapter_id: str, base: str,
+                      current_id: str) -> list[EditRevision]:
+        """``base`` 到 ``current`` 之间依次获准的版本（不含 base 本身）。"""
+        path: list[EditRevision] = []
+        node = self._get_revision_locked(chapter_id, current_id)
+        guard = 0
+        while node.id != base:
+            guard += 1
+            if node.parent is None or guard > 100000:
+                raise ManualError(
+                    f"版本 {base} 不在当前版本 {current_id} 的历史上，"
+                    "无法把改动落位到当前原文",
+                    code="revision_not_ancestor", http_status=409)
+            path.append(node)
+            node = self._get_revision_locked(chapter_id, node.parent)
+        path.reverse()
+        return path
+
+    def _rebase_ops_locked(self, chapter_id: str, base: str,
+                           ops: list[EditOp]) -> list[EditOp]:
+        """把基于旧版本 ``base`` 的改动映射到当前版本的坐标。
+
+        逐版本地把区间沿父链搬运：与路径上任一已获准改动的实际范围冲突
+        即整体拒绝；否则按该版本的替换长度差调整坐标。
+        """
+        collab = self._require_collaboration(chapter_id)
+        current_id = collab.current_revision_id or ""
+        if base == current_id:
+            return ops
+
+        path = self._chain_locked(chapter_id, base, current_id)
+
+        mapped = list(ops)
+        for revision in path:  # 按获准顺序逐版落位
+            spans = self._ops_in_parent(revision)
+            for op in mapped:
+                reason = self._op_conflicts(op, spans)
+                if reason is not None:
+                    raise ConflictError(
+                        "改动与之后获准的改动冲突，无法落到当前原文",
+                        code="edit_conflict",
+                        details={"conflict_reason": reason,
+                                 "conflicting_revision": revision.id,
+                                 "op": op.to_dict()})
+            new_mapped: list[EditOp] = []
+            for op in mapped:
+                if op.start == op.end:
+                    point, keep = _map_insertion(op.start, spans)
+                    if not keep:  # 冲突检查已覆盖，这里只是防御
+                        raise ConflictError(
+                            "插入点落入之后获准的替换范围",
+                            code="edit_conflict",
+                            details={"conflict_reason":
+                                     "insertion_inside_replacement"})
+                    new_mapped.append(EditOp(point, point, op.text))
+                else:
+                    span = _map_segment(op.start, op.end, spans)
+                    if span is None:  # 冲突检查已覆盖，这里只是防御
+                        raise ConflictError(
+                            "替换区间与之后获准的改动相交",
+                            code="edit_conflict",
+                            details={"conflict_reason":
+                                     "overlapping_replacements"})
+                    new_mapped.append(EditOp(span[0], span[1], op.text))
+            mapped = new_mapped
+
+        mapped = _sort_ops(mapped)
+        # 同一批改动可能在映射后落到同一位置（原先不相邻的两次插入被
+        # 映射到一起），需要重新做冲突校验
+        _conflicts_within(mapped)
+        return mapped
+
+    def submit_edit(self, chapter_id: str, base_revision: str,
+                    ops: list[Any], author: str = "") -> dict[str, Any]:
+        """以 ``base_revision`` 为依据提交一批改动，整体接纳或拒绝。"""
+        normalised = _sort_ops(_normalise_ops(ops))
+        if not normalised:
+            raise ManualError("改动列表不能为空", code="empty_ops")
+        _conflicts_within(normalised)
+
+        with self._lock:
+            collab = self._require_collaboration(chapter_id)
+            base = base_revision or collab.current_revision_id or ""
+            base_obj = self._get_revision_locked(chapter_id, base)
+            _check_within(normalised, len(base_obj.content),
+                          "op_out_of_range")
+
+            landed = self._rebase_ops_locked(chapter_id, base, normalised)
+            current_id = collab.current_revision_id or ""
+            current = self._get_revision_locked(chapter_id, current_id)
+            _check_within(landed, len(current.content), "op_out_of_range")
+            new_content, applied = apply_ops(current.content, landed)
+
+            number = len(self.revision_order.get(chapter_id, [])) + 1
+            revision = EditRevision(
+                id=_new_id("rev"), chapter_id=chapter_id, number=number,
+                parent=current_id, ops=landed, content=new_content,
+                applied=[{"start": start, "end": end, "new_len": new_len}
+                         for start, end, new_len in applied])
+            self.revisions[chapter_id][revision.id] = revision
+            self.revision_order[chapter_id].append(revision.id)
+            collab.current_revision_id = revision.id
+            self.chapters[chapter_id].content = new_content
+
+            affected = self._apply_revision_to_translations_locked(
+                chapter_id, revision)
+            self._persist_locked()
+            return {
+                "accepted": True,
+                "chapter_id": chapter_id,
+                "revision_id": revision.id,
+                "number": revision.number,
+                "base_revision_id": base,
+                "author": author,
+                "applied_ops": [dict(span) for span in revision.applied],
+                "chapter_content": new_content,
+                "revision": revision.to_dict(),
+                "affected_translations": affected,
+            }
+
+    # ==================================================================
+    # 译文与审核
+    # ==================================================================
+
+    def submit_translation(self, chapter_id: str, language: str,
+                           text: str, start: int, end: int,
+                           revision_id: Optional[str] = None,
+                           translator: str = "") -> dict[str, Any]:
+        """按章节、语言、原文版本与非空区间提交译文。"""
+        if not isinstance(language, str) or not language.strip():
+            raise ManualError("language 不能为空", code="missing_field")
+        if not isinstance(text, str) or text == "":
+            raise ManualError("译文不能为空", code="invalid_translation")
+        if not isinstance(start, int) or not isinstance(end, int):
+            raise ManualError("start/end 必须是整数", code="invalid_translation")
+        if start < 0 or end <= start:
+            raise ManualError("必须提交非空区间 [start, end)",
+                              code="invalid_translation")
+
+        with self._lock:
+            collab = self._require_collaboration(chapter_id)
+            base = revision_id or collab.current_revision_id or ""
+            source_rev = self._get_revision_locked(chapter_id, base)
+            if end > len(source_rev.content):
+                raise ManualError(
+                    f"区间 [{start}, {end}) 超出版本 {base} 的正文长度 "
+                    f"{len(source_rev.content)}", code="translation_out_of_range")
+
+            current_id = collab.current_revision_id or ""
+            current = self._get_revision_locked(chapter_id, current_id)
+            mapped = self._rebase_segment_locked(chapter_id, base,
+                                                 start, end)
+            if mapped is None:
+                raise ConflictError(
+                    "该区间已被之后的改动覆盖，译文无法落到当前原文",
+                    code="translation_stale",
+                    details={"revision_id": base})
+            cur_start, cur_end = mapped
+            source_text = current.content[cur_start:cur_end]
+
+            translation = Translation(
+                id=_new_id("tr"), chapter_id=chapter_id, language=language,
+                revision_id=current_id, start=cur_start, end=cur_end,
+                source_text=source_text, text=text, translator=translator,
+            )
+            self.translations[translation.id] = translation
+            self.translations_by_chapter.setdefault(chapter_id, {}) \
+                .setdefault(language, set()).add(translation.id)
+            self._persist_locked()
+            return translation.to_dict()
+
+    def _rebase_segment_locked(self, chapter_id: str, base: str,
+                               start: int, end: int
+                               ) -> Optional[tuple[int, int]]:
+        """把旧版本上的片段搬到当前版本；与后续改动相交则返回 None。"""
+        collab = self._require_collaboration(chapter_id)
+        current_id = collab.current_revision_id or ""
+        if base == current_id:
+            return start, end
+
+        path = self._chain_locked(chapter_id, base, current_id)
+
+        span: Optional[tuple[int, int]] = (start, end)
+        for revision in path:  # 按获准顺序逐版落位
+            if span is None:
+                break
+            span = _map_segment(span[0], span[1],
+                                self._ops_in_parent(revision))
+        return span
+
+    def list_translations(self, chapter_id: str,
+                          language: Optional[str] = None,
+                          status: Optional[str] = None) -> dict[str, Any]:
+        with self._lock:
+            self._require_collaboration(chapter_id)
+            wanted = None
+            if status is not None:
+                wanted = _STATUS_ALIASES.get(status)
+                if wanted is None:
+                    raise ManualError(
+                        f"未知状态 {status}；可用：pending/approved/"
+                        "rejected/superseded/stale",
+                        code="invalid_status")
+            by_language = self.translations_by_chapter.get(chapter_id, {})
+            languages = [language] if language else sorted(by_language)
+            items: list[dict[str, Any]] = []
+            for lang in languages:
+                for tid in by_language.get(lang, set()):
+                    translation = self.translations.get(tid)
+                    if translation is None:
+                        continue
+                    if wanted is not None and translation.status != wanted:
+                        continue
+                    items.append(translation.to_dict())
+            items.sort(key=lambda item: (item["language"], item["start"],
+                                         item["created_at"]))
+            return {
+                "chapter_id": chapter_id,
+                "revision_id": self.collaborations[chapter_id]
+                .current_revision_id,
+                "translations": items,
+            }
+
+    def get_translation(self, chapter_id: str,
+                        translation_id: str) -> dict[str, Any]:
+        with self._lock:
+            self._require_collaboration(chapter_id)
+            translation = self.translations.get(translation_id)
+            if translation is None or translation.chapter_id != chapter_id:
+                raise NotFoundError(f"译文 {translation_id} 不存在")
+            return translation.to_dict()
+
+    def approve_translation(self, chapter_id: str, translation_id: str,
+                            reviewer: str = "",
+                            supersedes: Optional[str] = None
+                            ) -> dict[str, Any]:
+        """通过译文；可显式替代一条区间完全相同的有效已审译段。"""
+        with self._lock:
+            self._require_collaboration(chapter_id)
+            translation = self.translations.get(translation_id)
+            if translation is None or translation.chapter_id != chapter_id:
+                raise NotFoundError(f"译文 {translation_id} 不存在")
+            if translation.status == "approved":
+                return translation.to_dict()
+            if translation.status != "pending":
+                raise ConflictError(
+                    f"译文状态为 {translation.status}，不能通过",
+                    code="translation_not_reviewable",
+                    details={"status": translation.status})
+
+            overlapping = self._overlapping_approved_locked(translation)
+            replacement: Optional[Translation] = None
+            if overlapping:
+                if supersedes is None:
+                    raise ConflictError(
+                        "同语言已有重叠的已审译段；如需替换请显式指定 "
+                        "supersedes",
+                        code="overlapping_translation",
+                        details={"overlapping": [
+                            {"translation_id": t.id, "start": t.start,
+                             "end": t.end} for t in overlapping]})
+                candidate = self.translations.get(supersedes)
+                if (candidate is None
+                        or candidate.chapter_id != chapter_id
+                        or candidate.language != translation.language
+                        or candidate.status != "approved"
+                        or (candidate.start, candidate.end)
+                        != (translation.start, translation.end)):
+                    raise ConflictError(
+                        "supersedes 必须指向同语言、仍有效且当前区间完全相同"
+                        "的已审译段",
+                        code="invalid_supersede_target")
+                others = [t for t in overlapping if t.id != candidate.id]
+                if others:
+                    raise ConflictError(
+                        "除被替代的译段外仍有重叠的已审译段，拒绝通过",
+                        code="overlapping_translation",
+                        details={"overlapping": [
+                            {"translation_id": t.id, "start": t.start,
+                             "end": t.end} for t in others]})
+                replacement = candidate
+
+            if replacement is not None:
+                replacement.status = "superseded"
+                replacement.superseded_by = translation.id
+                replacement.superseded_at = _now()
+            translation.status = "approved"
+            translation.decided_at = _now()
+            translation.reviewed_by = reviewer or translation.reviewed_by
+            self._persist_locked()
+            return {
+                **translation.to_dict(),
+                "superseded": replacement.to_dict() if replacement else None,
+            }
+
+    def reject_translation(self, chapter_id: str, translation_id: str,
+                           reviewer: str = "", reason: str = ""
+                           ) -> dict[str, Any]:
+        with self._lock:
+            self._require_collaboration(chapter_id)
+            translation = self.translations.get(translation_id)
+            if translation is None or translation.chapter_id != chapter_id:
+                raise NotFoundError(f"译文 {translation_id} 不存在")
+            if translation.status not in {"pending", "approved"}:
+                raise ConflictError(
+                    f"译文状态为 {translation.status}，不能驳回",
+                    code="translation_not_reviewable",
+                    details={"status": translation.status})
+            translation.status = "rejected"
+            translation.decided_at = _now()
+            translation.reviewed_by = reviewer or translation.reviewed_by
+            if reason:
+                translation.note = reason
+            self._persist_locked()
+            return translation.to_dict()
+
+    def _overlapping_approved_locked(self,
+                                     translation: Translation
+                                     ) -> list[Translation]:
+        result: list[Translation] = []
+        ids = self.translations_by_chapter.get(
+            translation.chapter_id, {}).get(translation.language, set())
+        for tid in ids:
+            other = self.translations.get(tid)
+            if (other is None or other.id == translation.id
+                    or other.status != "approved"):
+                continue
+            if max(other.start, translation.start) < min(other.end,
+                                                         translation.end):
+                result.append(other)
+        return result
+
+    def _apply_revision_to_translations_locked(
+            self, chapter_id: str, revision: EditRevision
+    ) -> list[dict[str, Any]]:
+        """按新版本的实际改动范围失效或平移译文。
+
+        - 替换区间与片段相交，或插入点落在片段内部 -> 失效（stale）；
+        - 插入在片段外或边界上 -> 只平移，插入的字不计入原片段；
+        - 片段整体位于改动之后 -> 平移到新版本坐标。
+        失效不可逆：原文之后改回也不恢复资格。
+        """
+        spans = self._ops_in_parent(revision)
+        if not spans:
+            return []
+        changed: list[dict[str, Any]] = []
+        for language, ids in self.translations_by_chapter.get(
+                chapter_id, {}).items():
+            for tid in list(ids):
+                translation = self.translations.get(tid)
+                if translation is None:
+                    continue
+                if translation.status not in _LIVE_TRANSLATION_STATES:
+                    continue
+                mapped = _map_segment(translation.start, translation.end,
+                                      spans)
+                if mapped is None:
+                    translation.status = "stale"
+                    translation.stale_reason = (
+                        f"源文版本 {revision.id} 改动了该译段覆盖的原文")
+                    translation.decided_at = _now()
+                    translation.revision_id = revision.id
+                    changed.append(translation.to_dict())
+                    continue
+                if (mapped != (translation.start, translation.end)
+                        or translation.revision_id != revision.id):
+                    translation.start, translation.end = mapped
+                    translation.revision_id = revision.id
+                    translation.source_text = \
+                        revision.content[mapped[0]:mapped[1]]
+                    changed.append(translation.to_dict())
+        return changed
+
+    # ==================================================================
+    # 读者视图
+    # ==================================================================
+
+    def read_chapter(self, chapter_id: str,
+                     language: Optional[str] = None) -> dict[str, Any]:
+        """同一当前版本的正文与有效已审译段。"""
+        with self._lock:
+            collab = self._require_collaboration(chapter_id)
+            current_id = collab.current_revision_id or ""
+            current = self._get_revision_locked(chapter_id, current_id)
+            by_language = self.translations_by_chapter.get(chapter_id, {})
+            languages = [language] if language else sorted(by_language)
+            segments: list[dict[str, Any]] = []
+            for lang in languages:
+                for tid in by_language.get(lang, set()):
+                    translation = self.translations.get(tid)
+                    if (translation is None
+                            or translation.status != "approved"
+                            or translation.revision_id != current_id):
+                        continue
+                    segments.append({
+                        "translation_id": translation.id,
+                        "language": translation.language,
+                        "revision_id": current_id,
+                        "start": translation.start,
+                        "end": translation.end,
+                        "source_text": translation.source_text,
+                        "text": translation.text,
+                    })
+            segments.sort(key=lambda seg: (seg["language"], seg["start"],
+                                           seg["end"]))
+            return {
+                "chapter_id": chapter_id,
+                "revision_id": current_id,
+                "revision_number": current.number,
+                "content": current.content,
+                "translations": segments,
+            }
+
+    # ==================================================================
+    # 持久化
+    # ==================================================================
+
+    @staticmethod
+    def _chapter_from(data: dict[str, Any]) -> Chapter:
+        return Chapter(**data)
+
+    @staticmethod
+    def _alias_from(data: dict[str, Any]) -> Alias:
+        return Alias(**data)
+
+    @staticmethod
+    def _manuscript_from(data: dict[str, Any]) -> Manuscript:
+        return Manuscript(**data)
+
+    @staticmethod
+    def _reference_from(data: dict[str, Any]) -> Reference:
+        return Reference(**data)
+
+    @staticmethod
+    def _translation_from(data: dict[str, Any]) -> Translation:
+        fields = {k: v for k, v in data.items()
+                  if k in Translation.__dataclass_fields__
+                  and k != "translation_id"}
+        fields["id"] = data.get("id") or data["translation_id"]
+        return Translation(**fields)
+
+    def _revision_from(self, data: dict[str, Any]) -> EditRevision:
+        return EditRevision(
+            id=data["revision_id"], chapter_id=data["chapter_id"],
+            number=data["number"], parent=data.get("parent"),
+            ops=[EditOp(**op) for op in data.get("ops", [])],
+            content=data.get("content", ""),
+            applied=[dict(span) for span in data.get("applied", [])],
+            created_at=data.get("created_at") or _now())
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "version": 1,
+                "chapters": [c.to_dict() for c in self.chapters.values()],
+                "aliases": [a.to_dict() for a in self.aliases.values()],
+                "split_candidates": {
+                    legacy: list(ids)
+                    for legacy, ids in self.split_candidates.items()},
+                "manuscripts": [m.to_dict()
+                                for m in self.manuscripts.values()],
+                "references": [r.to_dict()
+                               for r in self.references.values()],
+                "groups": list(self.groups),
+                "collaborations": [c.to_dict()
+                                   for c in self.collaborations.values()],
+                "revision_order": {cid: list(ids) for cid, ids in
+                                   self.revision_order.items()},
+                "revisions": {
+                    cid: [{**self.revisions[cid][rid].to_dict(),
+                           "content": self.revisions[cid][rid].content}
+                          for rid in order
+                          if rid in self.revisions.get(cid, {})]
+                    for cid, order in self.revision_order.items()},
+                "translations": [t.to_dict()
+                                 for t in self.translations.values()],
+            }
+
+    def restore(self, data: dict[str, Any]) -> None:
+        with self._lock:
+            self.chapters = {
+                c["id"]: self._chapter_from(c) for c in data.get("chapters", [])}
+            self.aliases = {
+                a["alias_name"]: self._alias_from(a)
+                for a in data.get("aliases", [])}
+            self.split_candidates = {
+                legacy: list(ids) for legacy, ids in
+                data.get("split_candidates", {}).items()}
+            self.manuscripts = {
+                m["legacy_id"]: self._manuscript_from(m)
+                for m in data.get("manuscripts", [])}
+            self.references = {
+                r["id"]: self._reference_from(r)
+                for r in data.get("references", [])}
+            self.groups = list(data.get("groups", []))
+            self.collaborations = {}
+            self.revisions = {}
+            self.revision_order = {}
+            self.translations = {}
+            self.translations_by_chapter = {}
+            for c in data.get("collaborations", []):
+                fields = {k: v for k, v in c.items()
+                          if k in Collaboration.__dataclass_fields__}
+                self.collaborations[c["chapter_id"]] = Collaboration(**fields)
+            for cid, items in data.get("revisions", {}).items():
+                self.revisions[cid] = {}
+                for item in items:
+                    revision = self._revision_from(item)
+                    self.revisions[cid][revision.id] = revision
+            self.revision_order = {
+                cid: list(ids) for cid, ids in
+                data.get("revision_order", {}).items()}
+            for item in data.get("translations", []):
+                translation = self._translation_from(item)
+                self.translations[translation.id] = translation
+                self.translations_by_chapter.setdefault(
+                    translation.chapter_id, {}).setdefault(
+                        translation.language, set()).add(translation.id)
+
+    def load(self) -> bool:
+        """从 ``persist_path`` 恢复状态；文件不存在时返回 False。"""
+        if not self._persist_path:
+            return False
+        try:
+            with open(self._persist_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except FileNotFoundError:
+            return False
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ManualError(f"无法读取持久化文件：{exc}",
+                              code="persist_load_failed", http_status=500)
+        self.restore(data)
+        return True
+
+    def _persist_locked(self) -> None:
+        if not self._persist_path:
+            return
+        payload = self.snapshot()  # 可重入锁
+        directory = os.path.dirname(os.path.abspath(self._persist_path))
+        os.makedirs(directory, exist_ok=True)
+        tmp_path = f"{self._persist_path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, self._persist_path)
+
+    def persist(self) -> None:
+        with self._lock:
+            self._persist_locked()
+
+    def set_persist_path(self, path: Optional[str]) -> None:
+        with self._lock:
+            self._persist_path = path
