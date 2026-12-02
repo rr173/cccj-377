@@ -32,7 +32,7 @@ python3 -I run_server.py --port 8080
 # 带持久化：重启后继续读取/操作已启用章节的校订与译审
 python3 -I run_server.py --port 8080 --data ./state.json
 
-# 复跑全部测试（149 个：领域单元 + HTTP 端到端 + 并发 + 持久化 + 离线撤回同步）
+# 复跑全部测试（184 个：领域单元 + HTTP 端到端 + 并发 + 持久化 + 离线撤回同步 + 检修工单）
 python3 -I run_tests.py
 
 # 端到端演示（旧拆分/别名/引用/校订/译审）
@@ -40,6 +40,9 @@ bash demo.sh
 
 # 离线清单发布 -> 终端领单回执 -> 错版撤回 -> 清除结案 -> 重启续接
 bash demo_offline.sh 8098
+
+# 检修工单 -> 设备周期就绪 -> 签核 -> 结案/停工 -> 交回 -> 重启续接
+bash demo_works.sh 8099
 ```
 
 > 一律用 `-I`（隔离模式）运行：不把当前目录、脚本目录放进 `sys.path`，
@@ -52,6 +55,7 @@ bash demo_offline.sh 8098
 manual_service/
   store.py    # 领域核心：章节/别名/稿件/引用/版本/译文、环检测、原子切换、持久化
   offline.py  # 离线清单/章版撤回/终端登记/领单对账单/回执/可能状态结案分析
+  works.py    # 检修工单：步骤依赖/设备条件/占用周期/就绪/签核/停工/交回
   server.py   # 标准库 ThreadingHTTPServer + JSON 路由
 tests/
   test_store.py            # 领域层单元测试
@@ -60,10 +64,13 @@ tests/
   test_collaboration_http.py  # 校订/译审 HTTP 端到端（含重启）
   test_offline_distribution.py  # 离线发布/撤回/单号协议/结案 DP/并发/持久化
   test_offline_http.py     # 离线分发 HTTP 端到端：终端模拟器、并发、重启
+  test_works.py            # 工单/设备周期领域层：依赖环、条件唯一、占用原子性
+  test_works_http.py       # 工单 HTTP 端到端：开单/就绪/签核/停工/交回/并发/重启
 run_server.py   # 服务入口
 run_tests.py    # 测试入口
 demo.sh         # 旧功能 curl 端到端演示
 demo_offline.sh # 离线撤回与终端同步 curl 演示（含重启续接）
+demo_works.sh   # 检修工单与设备交回 curl 演示（含重启续接）
 ```
 
 ## HTTP API
@@ -138,6 +145,30 @@ demo_offline.sh # 离线撤回与终端同步 curl 演示（含重启续接）
 > `order_number/order_seq`、`revisionNumber/sourceVersion/revisionId`、
 > `productLine/chapterId` 等 camelCase 变体。
 
+### 检修工单与设备占用周期
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/work-orders` | **开工单**：`chapter_id` + 已有原文版本（`revision_id` 或 `version`）+ `steps[]` + `conditions`；返回工单、原文快照、步骤进度与设备占用 |
+| GET | `/work-orders?status=` | 工单列表（可按 `open/closed/stopped` 过滤） |
+| GET | `/work-orders/{work_order_id}` | **查询工单**：步骤进度、`open/closed/stopped`、已签核记录（人员与当时实际依赖的设备周期） |
+| POST | `/work-orders/{wo}/steps/{step_id}/sign` | **签核一步**：`{signer}`；也可 `POST /work-orders/{wo}/sign` 带 `{step_id, signer}` |
+| POST | `/work-orders/{wo}/stop` | **主动停工**：`{reason, stopped_by}`；解除本单剩余占用、保留已签记录 |
+| POST | `/equipment` | 登记设备（`equipment_id`, `name?`）；重复登记幂等 |
+| GET | `/equipment` | 设备列表 |
+| GET | `/equipment/{equipment_id}` | **设备查询**：当前周期条件、阶段、仍持有占用的工单、全部周期历史 |
+| GET | `/cycles/{cycle_id}` | 按周期编号查询（含设备信息与持有工单） |
+| POST | `/equipment/{equipment_id}/ready` | 值班员确认**当前周期**条件已就绪（`{cycle_id?, confirmed_by}`） |
+| POST | `/equipment/{equipment_id}/handback` | 值班员**开始交回**当前周期（`{cycle_id?, started_by}`）；须无占用 |
+| POST | `/equipment/{equipment_id}/handback/complete` | 值班员**确认交回完成**（`{cycle_id?, confirmed_by}`） |
+| POST | `/cycles/{cycle_id}/ready` | 按周期编号就绪；跨周期迟到不生效 |
+| POST | `/cycles/{cycle_id}/handback` | 按周期编号开始交回 |
+| POST | `/cycles/{cycle_id}/handback/complete` | 按周期编号确认交回完成 |
+
+> 设备端点也接受 `ready|return` 等别名（`/equipment/{id}/return`、
+> `/equipment/{id}/return/complete`），字段同时接受
+> `chapterId/revisionId/sourceVersion`、`stepId/signedBy` 等 camelCase 变体。
+
 ### 状态码约定
 
 | 状态码 | code | 场景 |
@@ -160,6 +191,18 @@ demo_offline.sh # 离线撤回与终端同步 curl 演示（含重启续接）
 | 409 | `request_expired` | 同 `request_id` 重领时清单状态或终端最新确认已变化；body 带 `expired:true`，需用新请求号 |
 | 403 | `order_terminal_mismatch` | 终端提交了属于其他终端的单号回执（不能代为确认） |
 | 410 | `gone` | 引用断开：撤权、删稿或别名链断裂；**不返回正文**，但带 `explanation` |
+| 404 | `work_order_not_found` / `step_not_found` / `equipment_not_found` / `cycle_not_found` / `chapter_not_found` / `source_revision_not_found` | 工单/步骤/设备/周期/章节/原文版本不存在 |
+| 409 | `duplicate_step` / `unknown_prerequisite` / `dependency_cycle` | 步骤编号重复、前置步骤不存在、步骤依赖成环（返回 `cycle` 路径） |
+| 409 | `mixed_equipment_condition` | 同一工单对同一设备要求了两种条件 |
+| 400 | `missing_equipment_condition` | 步骤使用的设备没有给出条件 |
+| 409 | `equipment_condition_conflict` | 设备当前周期条件不同，须等当前周期交回后再开单 |
+| 409 | `equipment_handing_back` | 设备正在交回，暂停接收新工单 |
+| 409 | `prerequisite_unsigned` / `equipment_not_ready` | 前置步骤未签核 / 所需设备周期未就绪 |
+| 409 | `step_already_signed` | 每步只能签核一次 |
+| 409 | `work_order_stopped` / `work_order_closed` | 已停工不能签核 / 已结案 |
+| 409 | `equipment_in_use` | 周期仍被工单占用，不能开始交回 |
+| 409 | `stale_cycle` | 就绪/交回操作指向的周期已不是该设备当前周期（跨周期迟到） |
+| 409 | `invalid_cycle_transition` | 未开始交回就确认完成等非法阶段迁移 |
 
 ## 关键语义
 
@@ -480,3 +523,115 @@ curl -X POST .../terminals/t-01/receipts -d '{"order_no": 7}'
 - 复跑：`python3 -I run_tests.py`（新增 41 个离线测试，全量 149 个），
   或单独运行 `python3 -I -m unittest` 配合项目根 `sys.path`，
   推荐直接用 `python3 -I run_tests.py`。
+
+### 9. 检修工单与设备占用周期
+
+#### 9.1 开单：固定依据、唯一编号、无环依赖
+
+```bash
+curl -X POST http://127.0.0.1:8080/work-orders \
+  -H 'Content-Type: application/json' -d '{
+    "chapter_id": "c-manual",
+    "revision_id": "rev_xxx",          # 或 "version": 2（章内原文版本号）
+    "created_by": "bob",
+    "steps": [
+      {"step_id": "s1", "title": "断电挂牌", "equipment": ["eq-1"]},
+      {"step_id": "s2", "title": "接地检查", "depends_on": ["s1"],
+       "equipment": ["eq-1", "eq-2"]}
+    ],
+    "conditions": {"eq-1": "lockout", "eq-2": "grounded"}}'
+```
+
+- `chapter_id` 必须是已存在章节，且必须给出一个**已有**原文版本
+  （`revision_id` 或 `version`）；开单把该版本正文快照进工单。之后
+  校订产生新版本，`GET /work-orders/{id}` 读到的仍是开单时采用的原文，
+  工单的依据不随后续校订改变。
+- `steps` 至少一项；`step_id` 在工单内唯一；`depends_on`（别名
+  `prerequisites`）指向的步骤必须存在；依赖图先做迭代 DFS 环检测，成环
+  整单拒绝（409 `dependency_cycle` 并返回具体 `cycle`）。
+- 设备条件可写在顶层 `conditions`，也可写在步骤的 `equipment` 里
+  （`["eq-1"]`、`{"eq-1": "lockout"}` 或
+  `[{"equipment_id": "eq-1", "condition": "lockout"}]`）。**同一工单对
+  同一设备只能用一种条件**；步骤用到的设备都必须有明确条件。
+
+#### 9.2 开单即占用：整单原子
+
+- 开单时一次为所有必需设备取得占用：设备没有占用周期 → 开启一个带唯一
+  编号（`cyc_...`，另有对设备递增的 `cycle_number`）的新周期，条件固定为
+  本单要求，阶段 `awaiting_ready`；设备已有同条件周期 → 直接加入，成为
+  该周期的又一个持有工单。
+- 设备已有**另一条件**的周期 → 整单拒绝（409 `equipment_condition_conflict`），
+  须等当前周期交回。
+- 设备正在交回 → 整单拒绝（409 `equipment_handing_back`）。
+- 校验先针对全部设备做完，全部通过才在锁内真正开周期 / 加持有者，
+  因此任一设备无法取得占用都不会留下其他设备的部分占用。
+
+```json
+{"work_order_id": "wo_...", "status": "open", "content": "……开单时的原文……",
+ "conditions": {"eq-1": "lockout", "eq-2": "grounded"},
+ "progress": {"total": 2, "signed": 0, "remaining": 2, "signed_step_ids": []},
+ "equipment": [{"equipment_id": "eq-1", "condition": "lockout",
+                "cycle_id": "cyc_...", "stage": "awaiting_ready",
+                "ready": false, "held": true}, ...]}
+```
+
+#### 9.3 设备周期：就绪与交回
+
+```bash
+# 值班员确认「这个周期」的条件已就绪（cycle_id 可省略 = 当前周期）
+curl -X POST .../equipment/eq-1/ready \
+  -d '{"cycle_id":"cyc_...","confirmed_by":"duty-01"}'
+# 周期没有占用时，值班员才能开始交回
+curl -X POST .../equipment/eq-1/handback -d '{"started_by":"duty-01"}'
+# 开始交回后设备暂停接收任何工单；值班员确认交回完成
+curl -X POST .../equipment/eq-1/handback/complete -d '{"confirmed_by":"duty-01"}'
+```
+
+- 阶段迁移：`awaiting_ready → ready → handing_back → completed`。等待
+  就绪的周期也可直接开始交回并结束。
+- **就绪 / 开始交回 / 交回完成都针对确切周期**。带 `cycle_id` 调用时，
+  若该周期已不是设备当前周期（跨周期迟到的旧操作），返回 409
+  `stale_cycle`，新周期一字不改；对已 `completed` 的旧周期重复「交回
+  完成」是幂等空操作，同样不推进新周期。重复的「就绪」「开始交回」也
+  只保持原阶段，不会把阶段推到别处。
+- 开始交回要求周期**没有任何持有工单**（409 `equipment_in_use`）。
+
+#### 9.4 签核：前置已签 + 设备就绪
+
+```bash
+curl -X POST .../work-orders/wo_.../steps/s1/sign -d '{"signer":"alice"}'
+```
+
+- 只有该步骤的前置步骤全部签核，且本工单所需设备**在本工单占用的周期
+  内**全部处于 `ready` 才能签核；否则 409（`prerequisite_unsigned` /
+  `equipment_not_ready`，后者逐台列出未就绪设备与阶段）。
+- 每步只签核一次（重复 409 `step_already_signed`）。签核记录人员、时间
+  与**当时实际依赖的设备周期**（`equipment_cycles: {设备: 周期}`）。
+- 某台设备已没有本工单**未签**的依赖步骤时，立即解除本单对它的占用；
+  于是该设备可以立刻开始交回，而不必等整张工单结案。
+- 全部步骤签完 → 工单 `closed`（结案），并解除本单剩余全部占用。
+
+#### 9.5 停工与查询
+
+```bash
+curl -X POST .../work-orders/wo_.../stop \
+  -d '{"reason":"设备故障","stopped_by":"lead"}'
+curl .../work-orders/wo_...
+```
+
+- 主动停工：解除本单剩余占用、**保留已签记录**，之后该工单不能继续签核
+  （409 `work_order_stopped`）；重复停工幂等。已结案工单不能停工。
+- 查询工单返回 `status`（`open/closed/stopped`，另带中文 `status_zh` 与
+  `closed`/`stopped` 布尔）、`progress`（总数/已签/剩余/已签步骤号）、
+  `signatures`（每步的签核人、时间、实际依赖设备周期）与每台设备的
+  当前周期、条件、阶段和是否仍被本单持有。
+
+#### 9.6 并发与重启
+
+- 取得占用与开始交回共用 Store 的同一把 `RLock`：先取得占用则交回看到
+  持有人而拒绝（`equipment_in_use`），先进入交回则开单看到 `handing_back`
+  而拒绝（`equipment_handing_back`）——两者不可能同时成功。
+- `--data` 持久化覆盖工单、步骤签核记录、设备、周期与事件。`demo_works.sh`
+  在中途重启服务后继续就绪、签核、交回，依据与占用保持原样。
+- 复跑：`python3 -I run_tests.py`（新增 34 个工单测试：领域层 + HTTP
+  端到端 + 并发 + 重启）。

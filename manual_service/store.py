@@ -556,6 +556,9 @@ class Store:
         # ----- 离线清单 / 撤回 / 终端领单回执（见 offline.py）-----
         from .offline import OfflineService
         self.offline = OfflineService(self)
+        # ----- 检修工单 / 设备占用周期（见 works.py）-----
+        from .works import WorkOrderService
+        self.works = WorkOrderService(self)
 
     # ----- 离线分发委托（领域层便捷入口；HTTP 层直接用 store.offline）-----
 
@@ -1797,6 +1800,7 @@ class Store:
                 "translations": [t.to_dict()
                                  for t in self.translations.values()],
                 "offline": self.offline.snapshot(),
+                "works": self.works.snapshot(),
             }
 
     def restore(self, data: dict[str, Any]) -> None:
@@ -1841,6 +1845,8 @@ class Store:
                         translation.language, set()).add(translation.id)
             # 离线清单 / 撤回 / 终端单号与回执（旧快照无此键时保持空态）
             self.offline.restore(data.get("offline"))
+            # 检修工单 / 设备占用周期（旧快照无此键时保持空态）
+            self.works.restore(data.get("works"))
 
     def load(self) -> bool:
         """从 ``persist_path`` 恢复状态；文件不存在时返回 False。"""

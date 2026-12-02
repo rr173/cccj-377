@@ -418,6 +418,130 @@ class ManualHTTPRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, self.store.offline.pull_order(
             terminal_id=terminal_id, request_id=request_id))
 
+    # ------------------------------------------------------------------
+    # 检修工单 / 设备占用周期
+    # ------------------------------------------------------------------
+
+    def handle_work_order_create(self) -> None:
+        body = self._read_json()
+        result = self.store.works.create_work_order(
+            chapter_id=_pick_field(body, "chapter_id", "chapterId", "chapter"),
+            revision_id=_pick_field(body, "revision_id", "revisionId",
+                                    "rev_id", "revId", "revision"),
+            version=_pick_field(body, "version", "source_version",
+                                "sourceVersion", "revision_number",
+                                "revisionNumber", "revision_no"),
+            conditions=_pick_field(body, "conditions", "equipment_conditions",
+                                   "equipmentConditions"),
+            steps=_pick_field(body, "steps", "tasks", "procedure"),
+            created_by=_pick_field(body, "created_by", "createdBy",
+                                   "operator", "by") or "",
+            work_order_id=_pick_field(body, "work_order_id", "workOrderId",
+                                      "id"),
+        )
+        self._send_json(201, result)
+
+    def handle_work_order_list(self) -> None:
+        query = parse_qs(urlparse(self.path).query)
+        status = (query.get("status") or [None])[0]
+        self._send_json(200, self.store.works.list_work_orders(status))
+
+    def handle_work_order_get(self, work_order_id: str) -> None:
+        self._send_json(200,
+                        self.store.works.get_work_order(work_order_id))
+
+    def handle_work_order_sign(self, work_order_id: str,
+                               step_id: Optional[str] = None) -> None:
+        body = self._read_json()
+        if step_id is None:
+            step_id = _pick_field(body, "step_id", "stepId", "step")
+            if isinstance(step_id, str):
+                step_id = step_id.strip()
+        else:
+            body.setdefault("step_id", step_id)
+        if not isinstance(step_id, str) or not step_id.strip():
+            raise ManualError("签核需要 step_id", code="missing_field")
+        self._send_json(200, self.store.works.sign_step(
+            work_order_id, step_id.strip(),
+            signer=_pick_field(body, "signer", "signed_by", "signedBy",
+                               "by", "operator") or ""))
+
+    def handle_work_order_stop(self, work_order_id: str) -> None:
+        body = self._read_json()
+        self._send_json(200, self.store.works.stop_work_order(
+            work_order_id,
+            reason=_pick_field(body, "reason", "stop_reason") or "",
+            stopped_by=_pick_field(body, "stopped_by", "stoppedBy",
+                                   "operator", "by") or ""))
+
+    def handle_equipment_register(self) -> None:
+        body = self._read_json()
+        equipment_id = _pick_field(body, "equipment_id", "equipmentId",
+                                   "id", "设备编号")
+        if not isinstance(equipment_id, str) or not equipment_id.strip():
+            raise ManualError("需要 equipment_id", code="missing_field")
+        result = self.store.works.register_equipment(
+            equipment_id, name=_pick_field(body, "name", "label") or "")
+        self._send_json(200 if result.get("already_registered") else 201,
+                        result)
+
+    def handle_equipment_list(self) -> None:
+        self._send_json(200, self.store.works.list_equipment())
+
+    def handle_equipment_get(self, equipment_id: str) -> None:
+        self._send_json(200, self.store.works.get_equipment(equipment_id))
+
+    def handle_cycle_get(self, cycle_id: str) -> None:
+        self._send_json(200, self.store.works.get_cycle(cycle_id))
+
+    def handle_cycle_ready(self, equipment_id: str) -> None:
+        body = self._read_json()
+        self._send_json(200, self.store.works.mark_cycle_ready(
+            equipment_id,
+            cycle_id=_pick_field(body, "cycle_id", "cycleId"),
+            confirmed_by=_pick_field(body, "confirmed_by", "confirmedBy",
+                                     "operator", "by") or ""))
+
+    def handle_cycle_ready_by_cycle(self, cycle_id: str) -> None:
+        body = self._read_json()
+        cycle = self.store.works.get_cycle(cycle_id)
+        self._send_json(200, self.store.works.mark_cycle_ready(
+            cycle["equipment_id"], cycle_id=cycle_id,
+            confirmed_by=_pick_field(body, "confirmed_by", "confirmedBy",
+                                     "operator", "by") or ""))
+
+    def handle_cycle_handback_start_by_cycle(self, cycle_id: str) -> None:
+        body = self._read_json()
+        cycle = self.store.works.get_cycle(cycle_id)
+        self._send_json(200, self.store.works.start_handback(
+            cycle["equipment_id"], cycle_id=cycle_id,
+            started_by=_pick_field(body, "started_by", "startedBy",
+                                   "operator", "by") or ""))
+
+    def handle_cycle_handback_complete_by_cycle(self, cycle_id: str) -> None:
+        body = self._read_json()
+        cycle = self.store.works.get_cycle(cycle_id)
+        self._send_json(200, self.store.works.complete_handback(
+            cycle["equipment_id"], cycle_id=cycle_id,
+            confirmed_by=_pick_field(body, "confirmed_by", "confirmedBy",
+                                     "operator", "by") or ""))
+
+    def handle_cycle_handback_start(self, equipment_id: str) -> None:
+        body = self._read_json()
+        self._send_json(200, self.store.works.start_handback(
+            equipment_id,
+            cycle_id=_pick_field(body, "cycle_id", "cycleId"),
+            started_by=_pick_field(body, "started_by", "startedBy",
+                                   "operator", "by") or ""))
+
+    def handle_cycle_handback_complete(self, equipment_id: str) -> None:
+        body = self._read_json()
+        self._send_json(200, self.store.works.complete_handback(
+            equipment_id,
+            cycle_id=_pick_field(body, "cycle_id", "cycleId"),
+            confirmed_by=_pick_field(body, "confirmed_by", "confirmedBy",
+                                     "operator", "by") or ""))
+
     def _build_receipt(self, terminal_id: Any, body: dict[str, Any],
                        order_no: Any = None) -> dict[str, Any]:
         if order_no is None:
@@ -496,6 +620,16 @@ ROUTES: dict[str, dict[str, Callable[..., None]]] = {
             ManualHTTPRequestHandler.handle_get_translation,
         "/chapters/{chapter_id}/read":
             ManualHTTPRequestHandler.handle_read_chapter,
+        # ----- 检修工单 / 设备占用周期 -----
+        "/work-orders": ManualHTTPRequestHandler.handle_work_order_list,
+        "/work-orders/{work_order_id}":
+            ManualHTTPRequestHandler.handle_work_order_get,
+        "/equipment": ManualHTTPRequestHandler.handle_equipment_list,
+        "/equipment/{equipment_id}":
+            ManualHTTPRequestHandler.handle_equipment_get,
+        "/equipment/{equipment_id}/cycle":
+            ManualHTTPRequestHandler.handle_equipment_get,
+        "/cycles/{cycle_id}": ManualHTTPRequestHandler.handle_cycle_get,
         # ----- 离线清单 / 撤回 / 分发下载 -----
         "/offline/manifests":
             ManualHTTPRequestHandler.handle_offline_list_manifests,
@@ -572,6 +706,34 @@ ROUTES: dict[str, dict[str, Callable[..., None]]] = {
             ManualHTTPRequestHandler.handle_approve_translation,
         "/chapters/{chapter_id}/translations/{translation_id}/reject":
             ManualHTTPRequestHandler.handle_reject_translation,
+        # ----- 检修工单 -----
+        "/work-orders": ManualHTTPRequestHandler.handle_work_order_create,
+        "/work-orders/{work_order_id}/steps/{step_id}/sign":
+            ManualHTTPRequestHandler.handle_work_order_sign,
+        "/work-orders/{work_order_id}/sign":
+            ManualHTTPRequestHandler.handle_work_order_sign,
+        "/work-orders/{work_order_id}/stop":
+            ManualHTTPRequestHandler.handle_work_order_stop,
+        # ----- 设备登记与占用周期 -----
+        "/equipment": ManualHTTPRequestHandler.handle_equipment_register,
+        "/equipment/{equipment_id}/ready":
+            ManualHTTPRequestHandler.handle_cycle_ready,
+        "/equipment/{equipment_id}/handback":
+            ManualHTTPRequestHandler.handle_cycle_handback_start,
+        "/equipment/{equipment_id}/handback/start":
+            ManualHTTPRequestHandler.handle_cycle_handback_start,
+        "/equipment/{equipment_id}/handback/complete":
+            ManualHTTPRequestHandler.handle_cycle_handback_complete,
+        "/equipment/{equipment_id}/return":
+            ManualHTTPRequestHandler.handle_cycle_handback_start,
+        "/equipment/{equipment_id}/return/complete":
+            ManualHTTPRequestHandler.handle_cycle_handback_complete,
+        "/cycles/{cycle_id}/ready":
+            ManualHTTPRequestHandler.handle_cycle_ready_by_cycle,
+        "/cycles/{cycle_id}/handback":
+            ManualHTTPRequestHandler.handle_cycle_handback_start_by_cycle,
+        "/cycles/{cycle_id}/handback/complete":
+            ManualHTTPRequestHandler.handle_cycle_handback_complete_by_cycle,
         # ----- 离线清单发布 -----
         "/offline/manifests":
             ManualHTTPRequestHandler.handle_offline_publish,
