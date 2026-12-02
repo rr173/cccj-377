@@ -263,11 +263,192 @@ class ManualHTTPRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, self.store.read_chapter(
             chapter_id, language=language))
 
+    # ------------------------------------------------------------------
+    # 离线清单发布 / 章版撤回 / 终端领单回执
+    # ------------------------------------------------------------------
+
+    def handle_offline_publish(self) -> None:
+        body = self._read_json()
+        result = self.store.offline.publish_manifest(
+            product_line=_pick_field(body, "product_line", "productLine",
+                                     "line"),
+            entries=_pick_field(body, "entries", "items", "chapters",
+                                "selections", "清单") or [],
+            published_by=_pick_field(body, "published_by", "publisher",
+                                     "published_by_name", "by") or "",
+            note=_pick_field(body, "note", "remark") or "",
+        )
+        self._send_json(201, result)
+
+    def handle_offline_list_manifests(self) -> None:
+        query = parse_qs(urlparse(self.path).query)
+        product_line = (query.get("product_line") or query.get("line")
+                        or [None])[0]
+        self._send_json(200,
+                        self.store.offline.list_manifests(product_line))
+
+    def handle_offline_get_manifest(self, manifest_id: str) -> None:
+        self._send_json(200, self.store.offline.get_manifest(manifest_id))
+
+    def handle_offline_current_manifest(self, product_line: str) -> None:
+        self._send_json(
+            200, self.store.offline.current_manifest(product_line))
+
+    def handle_offline_package(self, product_line: str) -> None:
+        self._send_json(200, self.store.offline.package(product_line))
+
+    def handle_offline_withdraw(self) -> None:
+        body = self._read_json()
+        result = self.store.offline.withdraw_edition(
+            product_line=_pick_field(body, "product_line", "productLine",
+                                     "line"),
+            chapter_id=_pick_field(body, "chapter_id", "chapterId",
+                                   "chapter", "章号"),
+            version=_pick_field(body, "version", "source_version",
+                                "sourceVersion", "revision_number",
+                                "revisionNumber", "revision_no",
+                                "revisionNo"),
+            revision_id=_pick_field(body, "revision_id", "revisionId",
+                                    "rev_id", "revId", "revision"),
+            edition_id=_pick_field(body, "edition_id", "editionId",
+                                   "edition"),
+            reason=_pick_field(body, "reason", "revoke_reason",
+                               "recall_reason") or "",
+            withdrawn_by=_pick_field(body, "withdrawn_by", "withdrawnBy",
+                                     "operator", "by") or "",
+        )
+        self._send_json(200, result)
+
+    def handle_offline_edition_withdraw(self, edition_id: str) -> None:
+        body = self._read_json()
+        result = self.store.offline.withdraw_edition(
+            edition_id=edition_id,
+            reason=_pick_field(body, "reason", "revoke_reason") or "",
+            withdrawn_by=_pick_field(body, "withdrawn_by", "operator",
+                                     "by") or "")
+        self._send_json(200, result)
+
+    def handle_offline_list_withdrawals(self) -> None:
+        self._send_json(200, self.store.offline.list_withdrawals())
+
+    def handle_offline_get_withdrawal(self, withdrawal_id: str) -> None:
+        query = parse_qs(urlparse(self.path).query)
+        status_filter = (query.get("status") or [None])[0]
+        self._send_json(200, self.store.offline.withdrawal_report(
+            withdrawal_id, status_filter=status_filter))
+
+    def handle_offline_edition_content(self, edition_id: str) -> None:
+        self._send_json(
+            200, self.store.offline.get_edition_content(edition_id))
+
+    def handle_offline_distribution_content(self, product_line: str,
+                                           chapter_id: str,
+                                           version: str) -> None:
+        self._send_json(200, self.store.offline.get_edition_content_by_ref(
+            product_line, chapter_id, version))
+
+    def handle_terminal_register(self) -> None:
+        body = self._read_json()
+        result = self.store.offline.register_terminal(
+            terminal_id=_pick_field(body, "terminal_id", "terminalId", "id",
+                                    "终端编号"),
+            product_line=_pick_field(body, "product_line", "productLine",
+                                     "line"),
+            name=_pick_field(body, "name", "terminal_name", "label") or "",
+        )
+        self._send_json(201 if not result.get("already_registered")
+                        else 200, result)
+
+    def handle_terminal_list(self) -> None:
+        query = parse_qs(urlparse(self.path).query)
+        product_line = (query.get("product_line") or query.get("line")
+                        or [None])[0]
+        self._send_json(200,
+                        self.store.offline.list_terminals(product_line))
+
+    def handle_terminal_get(self, terminal_id: str) -> None:
+        self._send_json(200, self.store.offline.get_terminal(terminal_id))
+
+    def handle_terminal_pull_post(self, terminal_id: str) -> None:
+        body = self._read_json()
+        request_id = _pick_field(body, "request_id", "requestId",
+                                 "request_no", "requestNo",
+                                 "request_number", "requestNumber",
+                                 "req_id", "reqId", "nonce", "请求号")
+        self._send_json(200, self.store.offline.pull_order(
+            terminal_id=terminal_id, request_id=request_id))
+
+    def handle_terminal_pull_get(self, terminal_id: str) -> None:
+        query = parse_qs(urlparse(self.path).query)
+        request_id = (query.get("request_id") or query.get("request_no")
+                      or query.get("request_number") or query.get("req_id")
+                      or [None])[0]
+        self._send_json(200, self.store.offline.pull_order(
+            terminal_id=terminal_id, request_id=request_id))
+
+    def handle_terminal_receipt(self, terminal_id: str) -> None:
+        body = self._read_json()
+        self._send_json(200, self._build_receipt(terminal_id, body))
+
+    def handle_order_receipt(self, order_no: str) -> None:
+        body = self._read_json()
+        terminal_id = _pick_field(body, "terminal_id", "terminalId",
+                                  "terminal")
+        self._send_json(200, self._build_receipt(
+            terminal_id, body, order_no=order_no))
+
+    def handle_receipt_global(self) -> None:
+        body = self._read_json()
+        terminal_id = _pick_field(body, "terminal_id", "terminalId",
+                                  "terminal")
+        order_no = _pick_field(body, "order_no", "order_number",
+                               "order_seq", "order")
+        self._send_json(200, self._build_receipt(
+            terminal_id, body, order_no=order_no))
+
+    def handle_offline_pull_body(self) -> None:
+        """``POST /offline/pull`` 一类入口：终端编号也放在请求体里。"""
+        body = self._read_json()
+        terminal_id = _pick_field(body, "terminal_id", "terminalId",
+                                  "terminal", "终端编号")
+        request_id = _pick_field(body, "request_id", "requestId",
+                                 "request_no", "requestNo",
+                                 "request_number", "requestNumber",
+                                 "req_id", "nonce", "请求号")
+        self._send_json(200, self.store.offline.pull_order(
+            terminal_id=terminal_id, request_id=request_id))
+
+    def _build_receipt(self, terminal_id: Any, body: dict[str, Any],
+                       order_no: Any = None) -> dict[str, Any]:
+        if order_no is None:
+            order_no = _pick_field(body, "order_no", "orderNo",
+                                   "order_number", "orderNumber",
+                                   "order_seq", "orderSeq", "order")
+        installed = _pick_field(body, "installed", "installed_chapters",
+                                "installedChapters", "state", "local_state")
+        deleted = _pick_field(body, "deleted", "deleted_chapters",
+                              "deletedChapters", "removed_chapters")
+        return self.store.offline.submit_receipt(
+            terminal_id=terminal_id, order_no=order_no,
+            status=_pick_field(body, "status", "result") or "installed",
+            installed=installed if isinstance(installed, list) else None,
+            deleted=deleted if isinstance(deleted, list) else None,
+            note=_pick_field(body, "note", "remark") or "")
+
 
 def _require(body: dict[str, Any], key: str) -> Any:
     if key not in body or body[key] in (None, "", []):
         raise ManualError(f"缺少必填字段 {key}", code="missing_field")
     return body[key]
+
+
+def _pick_field(body: dict[str, Any], *keys: str,
+                default: Any = None) -> Any:
+    """按候选键名取第一个存在且非 None 的字段（兼容不同客户端命名）。"""
+    for key in keys:
+        if key in body and body[key] is not None:
+            return body[key]
+    return default
 
 
 def _int_field(body: dict[str, Any], key: str) -> int:
@@ -315,6 +496,58 @@ ROUTES: dict[str, dict[str, Callable[..., None]]] = {
             ManualHTTPRequestHandler.handle_get_translation,
         "/chapters/{chapter_id}/read":
             ManualHTTPRequestHandler.handle_read_chapter,
+        # ----- 离线清单 / 撤回 / 分发下载 -----
+        "/offline/manifests":
+            ManualHTTPRequestHandler.handle_offline_list_manifests,
+        "/offline/manifests/{manifest_id}":
+            ManualHTTPRequestHandler.handle_offline_get_manifest,
+        "/offline/lines/{product_line}/manifest":
+            ManualHTTPRequestHandler.handle_offline_current_manifest,
+        "/offline/lines/{product_line}/package":
+            ManualHTTPRequestHandler.handle_offline_package,
+        "/offline/lines/{product_line}/chapters/{chapter_id}/versions/{version}/content":
+            ManualHTTPRequestHandler.handle_offline_distribution_content,
+        "/offline/withdrawals":
+            ManualHTTPRequestHandler.handle_offline_list_withdrawals,
+        "/offline/withdrawals/{withdrawal_id}":
+            ManualHTTPRequestHandler.handle_offline_get_withdrawal,
+        "/offline/editions/{edition_id}/content":
+            ManualHTTPRequestHandler.handle_offline_edition_content,
+        "/offline/revocations":
+            ManualHTTPRequestHandler.handle_offline_list_withdrawals,
+        "/offline/revocations/{withdrawal_id}":
+            ManualHTTPRequestHandler.handle_offline_get_withdrawal,
+        "/manifests":
+            ManualHTTPRequestHandler.handle_offline_list_manifests,
+        "/manifests/{manifest_id}":
+            ManualHTTPRequestHandler.handle_offline_get_manifest,
+        "/product-lines/{product_line}/manifest":
+            ManualHTTPRequestHandler.handle_offline_current_manifest,
+        "/offline/product-lines/{product_line}/manifest":
+            ManualHTTPRequestHandler.handle_offline_current_manifest,
+        # ----- 终端登记与领单（GET 也支持 ?request_id=）-----
+        "/terminals": ManualHTTPRequestHandler.handle_terminal_list,
+        "/terminals/{terminal_id}":
+            ManualHTTPRequestHandler.handle_terminal_get,
+        "/terminals/{terminal_id}/pull":
+            ManualHTTPRequestHandler.handle_terminal_pull_get,
+        "/terminals/{terminal_id}/orders":
+            ManualHTTPRequestHandler.handle_terminal_pull_get,
+        "/terminal": ManualHTTPRequestHandler.handle_terminal_list,
+        "/terminal/{terminal_id}":
+            ManualHTTPRequestHandler.handle_terminal_get,
+        "/terminal/{terminal_id}/pull":
+            ManualHTTPRequestHandler.handle_terminal_pull_get,
+        "/terminal/{terminal_id}/orders":
+            ManualHTTPRequestHandler.handle_terminal_pull_get,
+        # ----- /offline 前缀下的终端别名 -----
+        "/offline/terminals": ManualHTTPRequestHandler.handle_terminal_list,
+        "/offline/terminals/{terminal_id}":
+            ManualHTTPRequestHandler.handle_terminal_get,
+        "/offline/terminals/{terminal_id}/pull":
+            ManualHTTPRequestHandler.handle_terminal_pull_get,
+        "/offline/terminals/{terminal_id}/orders":
+            ManualHTTPRequestHandler.handle_terminal_pull_get,
     },
     "POST": {
         "/chapters": ManualHTTPRequestHandler.handle_create_chapter,
@@ -339,6 +572,70 @@ ROUTES: dict[str, dict[str, Callable[..., None]]] = {
             ManualHTTPRequestHandler.handle_approve_translation,
         "/chapters/{chapter_id}/translations/{translation_id}/reject":
             ManualHTTPRequestHandler.handle_reject_translation,
+        # ----- 离线清单发布 -----
+        "/offline/manifests":
+            ManualHTTPRequestHandler.handle_offline_publish,
+        "/offline/publish":
+            ManualHTTPRequestHandler.handle_offline_publish,
+        "/offline/lists":
+            ManualHTTPRequestHandler.handle_offline_publish,
+        "/manifests":
+            ManualHTTPRequestHandler.handle_offline_publish,
+        # ----- 章版永久撤回与影响报告 -----
+        "/offline/withdrawals":
+            ManualHTTPRequestHandler.handle_offline_withdraw,
+        "/offline/withdraw":
+            ManualHTTPRequestHandler.handle_offline_withdraw,
+        "/offline/revocations":
+            ManualHTTPRequestHandler.handle_offline_withdraw,
+        "/offline/editions/withdraw":
+            ManualHTTPRequestHandler.handle_offline_withdraw,
+        "/offline/editions/{edition_id}/withdraw":
+            ManualHTTPRequestHandler.handle_offline_edition_withdraw,
+        # ----- 终端登记 -----
+        "/terminals": ManualHTTPRequestHandler.handle_terminal_register,
+        "/terminal": ManualHTTPRequestHandler.handle_terminal_register,
+        "/terminals/register":
+            ManualHTTPRequestHandler.handle_terminal_register,
+        "/offline/terminals":
+            ManualHTTPRequestHandler.handle_terminal_register,
+        "/offline/pull":
+            ManualHTTPRequestHandler.handle_offline_pull_body,
+        "/offline/orders":
+            ManualHTTPRequestHandler.handle_offline_pull_body,
+        "/offline/receipts":
+            ManualHTTPRequestHandler.handle_receipt_global,
+        # ----- 终端领单（请求号幂等）-----
+        "/terminals/{terminal_id}/pull":
+            ManualHTTPRequestHandler.handle_terminal_pull_post,
+        "/terminals/{terminal_id}/orders":
+            ManualHTTPRequestHandler.handle_terminal_pull_post,
+        "/terminals/{terminal_id}/fetch":
+            ManualHTTPRequestHandler.handle_terminal_pull_post,
+        "/terminal/{terminal_id}/pull":
+            ManualHTTPRequestHandler.handle_terminal_pull_post,
+        "/terminal/{terminal_id}/orders":
+            ManualHTTPRequestHandler.handle_terminal_pull_post,
+        "/offline/terminals/{terminal_id}/pull":
+            ManualHTTPRequestHandler.handle_terminal_pull_post,
+        "/offline/terminals/{terminal_id}/orders":
+            ManualHTTPRequestHandler.handle_terminal_pull_post,
+        # ----- 安装回执 -----
+        "/terminals/{terminal_id}/receipts":
+            ManualHTTPRequestHandler.handle_terminal_receipt,
+        "/terminals/{terminal_id}/receipt":
+            ManualHTTPRequestHandler.handle_terminal_receipt,
+        "/terminals/{terminal_id}/ack":
+            ManualHTTPRequestHandler.handle_terminal_receipt,
+        "/terminal/{terminal_id}/receipts":
+            ManualHTTPRequestHandler.handle_terminal_receipt,
+        "/offline/terminals/{terminal_id}/receipts":
+            ManualHTTPRequestHandler.handle_terminal_receipt,
+        "/offline/terminals/{terminal_id}/receipt":
+            ManualHTTPRequestHandler.handle_terminal_receipt,
+        "/orders/{order_no}/receipt":
+            ManualHTTPRequestHandler.handle_order_receipt,
+        "/receipts": ManualHTTPRequestHandler.handle_receipt_global,
     },
     "DELETE": {
         "/manuscripts/{legacy_id}":

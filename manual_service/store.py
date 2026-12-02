@@ -553,6 +553,103 @@ class Store:
         # chapter_id -> language -> translation_id 集合
         self.translations_by_chapter: dict[str, dict[str, set[str]]] = {}
         self._persist_path: Optional[str] = None
+        # ----- 离线清单 / 撤回 / 终端领单回执（见 offline.py）-----
+        from .offline import OfflineService
+        self.offline = OfflineService(self)
+
+    # ----- 离线分发委托（领域层便捷入口；HTTP 层直接用 store.offline）-----
+
+    def register_terminal(self, terminal_id: Any = None,
+                          product_line: Any = None, name: str = "",
+                          **kwargs: Any) -> dict[str, Any]:
+        return self.offline.register_terminal(
+            terminal_id=terminal_id, product_line=product_line,
+            name=name, **kwargs)
+
+    def publish_manifest(self, product_line: Any = None,
+                         entries: Any = None, published_by: str = "",
+                         note: str = "", **kwargs: Any) -> dict[str, Any]:
+        return self.offline.publish_manifest(
+            product_line=product_line, entries=entries,
+            published_by=published_by, note=note, **kwargs)
+
+    def publish_offline_manifest(self, *args: Any, **kwargs: Any
+                                 ) -> dict[str, Any]:
+        return self.offline.publish_manifest(*args, **kwargs)
+
+    def list_manifests(self, product_line: Optional[str] = None,
+                       **kwargs: Any) -> dict[str, Any]:
+        return self.offline.list_manifests(product_line, **kwargs)
+
+    def get_manifest(self, manifest_id: str) -> dict[str, Any]:
+        return self.offline.get_manifest(manifest_id)
+
+    def current_manifest(self, product_line: str) -> dict[str, Any]:
+        return self.offline.current_manifest(product_line)
+
+    def pull_order(self, terminal_id: Any = None, request_id: Any = None,
+                   **kwargs: Any) -> dict[str, Any]:
+        return self.offline.pull_order(
+            terminal_id=terminal_id, request_id=request_id, **kwargs)
+
+    def pull_terminal_order(self, *args: Any, **kwargs: Any
+                             ) -> dict[str, Any]:
+        return self.offline.pull_order(*args, **kwargs)
+
+    def submit_receipt(self, terminal_id: Any = None, order_no: Any = None,
+                       status: str = "installed",
+                       installed: Optional[list[Any]] = None,
+                       deleted: Optional[list[Any]] = None,
+                       note: str = "", **kwargs: Any) -> dict[str, Any]:
+        return self.offline.submit_receipt(
+            terminal_id=terminal_id, order_no=order_no, status=status,
+            installed=installed, deleted=deleted, note=note, **kwargs)
+
+    def submit_install_receipt(self, *args: Any, **kwargs: Any
+                               ) -> dict[str, Any]:
+        return self.offline.submit_receipt(*args, **kwargs)
+
+    def withdraw_edition(self, product_line: Any = None, chapter_id: Any = None,
+                         version: Any = None, revision_id: Any = None,
+                         edition_id: Any = None, reason: str = "",
+                         withdrawn_by: str = "", **kwargs: Any
+                         ) -> dict[str, Any]:
+        return self.offline.withdraw_edition(
+            product_line=product_line, chapter_id=chapter_id, version=version,
+            revision_id=revision_id, edition_id=edition_id, reason=reason,
+            withdrawn_by=withdrawn_by, **kwargs)
+
+    def recall_edition(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return self.offline.withdraw_edition(*args, **kwargs)
+
+    def withdrawal_report(self, withdrawal_id: str,
+                          status_filter: Optional[str] = None,
+                          **kwargs: Any) -> dict[str, Any]:
+        return self.offline.withdrawal_report(
+            withdrawal_id, status_filter=status_filter, **kwargs)
+
+    def get_withdrawal_report(self, *args: Any, **kwargs: Any
+                              ) -> dict[str, Any]:
+        return self.offline.withdrawal_report(*args, **kwargs)
+
+    def list_withdrawals(self) -> dict[str, Any]:
+        return self.offline.list_withdrawals()
+
+    def list_terminals(self, product_line: Optional[str] = None
+                       ) -> dict[str, Any]:
+        return self.offline.list_terminals(product_line)
+
+    def get_terminal(self, terminal_id: str) -> dict[str, Any]:
+        return self.offline.get_terminal(terminal_id)
+
+    def get_edition_content(self, edition_id: str) -> dict[str, Any]:
+        return self.offline.get_edition_content(edition_id)
+
+    def get_edition_content_by_ref(self, product_line: str,
+                                  chapter_id: str,
+                                  version: Any) -> dict[str, Any]:
+        return self.offline.get_edition_content_by_ref(
+            product_line, chapter_id, version)
 
     # ----- 章节 -----------------------------------------------------------
 
@@ -1699,6 +1796,7 @@ class Store:
                     for cid, order in self.revision_order.items()},
                 "translations": [t.to_dict()
                                  for t in self.translations.values()],
+                "offline": self.offline.snapshot(),
             }
 
     def restore(self, data: dict[str, Any]) -> None:
@@ -1741,6 +1839,8 @@ class Store:
                 self.translations_by_chapter.setdefault(
                     translation.chapter_id, {}).setdefault(
                         translation.language, set()).add(translation.id)
+            # 离线清单 / 撤回 / 终端单号与回执（旧快照无此键时保持空态）
+            self.offline.restore(data.get("offline"))
 
     def load(self) -> bool:
         """从 ``persist_path`` 恢复状态；文件不存在时返回 False。"""

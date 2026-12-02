@@ -1,6 +1,6 @@
 # 旧手册拆分 · 兼容别名与外部引用服务
 
-把旧手册拆分给多个产品线维护时，本服务负责五件事：
+把旧手册拆分给多个产品线维护时，本服务负责六件事：
 
 1. **历史章节编号（外部书签）的兼容解析**——旧编号可被确认为兼容别名，
    声明以后只指向主线（`mainline`）或一个明确迁移章节（`migration`）；
@@ -13,7 +13,14 @@
    观察到中间态的重定向循环；
 5. **协作校订与译审**——编辑基于旧版本提交区间改动（可自动落到当前原文
    的对应位置），译员按原文区间提交译文，审稿人通过或驳回；读者拿到
-   「同一当前版本」的正文与仍然有效的已审译段。
+   「同一当前版本」的正文与仍然有效的已审译段；
+6. **离线清单发布、错版永久撤回与终端同步**——出版人员按「产品线 + 现有
+   章号 + 原文版本号」发布完整离线清单（发布即快照，编辑后续校订不影响
+   已发布清单）；章版可永久撤回并立即退出清单、禁止再发布与下载；现场
+   终端以唯一编号登记到产品线，凭请求号领取全局唯一、对终端递增的单号
+   对账单（待装章版正文 + 待删章号），支持跳过中间单、乱序/重复回执与
+   重启续接；每次撤回给出受影响终端的「待清除 / 已清除」判定，只有足以
+   排除错版残留的安装回执才能结案。
 
 纯 Python 标准库实现，无第三方依赖。
 
@@ -25,11 +32,14 @@ python3 -I run_server.py --port 8080
 # 带持久化：重启后继续读取/操作已启用章节的校订与译审
 python3 -I run_server.py --port 8080 --data ./state.json
 
-# 复跑全部测试（108 个：领域单元 + HTTP 端到端 + 并发 + 持久化）
+# 复跑全部测试（149 个：领域单元 + HTTP 端到端 + 并发 + 持久化 + 离线撤回同步）
 python3 -I run_tests.py
 
-# 端到端演示
+# 端到端演示（旧拆分/别名/引用/校订/译审）
 bash demo.sh
+
+# 离线清单发布 -> 终端领单回执 -> 错版撤回 -> 清除结案 -> 重启续接
+bash demo_offline.sh 8098
 ```
 
 > 一律用 `-I`（隔离模式）运行：不把当前目录、脚本目录放进 `sys.path`，
@@ -41,15 +51,19 @@ bash demo.sh
 ```
 manual_service/
   store.py    # 领域核心：章节/别名/稿件/引用/版本/译文、环检测、原子切换、持久化
+  offline.py  # 离线清单/章版撤回/终端登记/领单对账单/回执/可能状态结案分析
   server.py   # 标准库 ThreadingHTTPServer + JSON 路由
 tests/
   test_store.py            # 领域层单元测试
   test_http.py             # 真实 HTTP 端口端到端测试（含并发压测）
   test_collaboration.py    # 校订/译审领域层：落位、冲突、失效、并发、持久化
   test_collaboration_http.py  # 校订/译审 HTTP 端到端（含重启）
+  test_offline_distribution.py  # 离线发布/撤回/单号协议/结案 DP/并发/持久化
+  test_offline_http.py     # 离线分发 HTTP 端到端：终端模拟器、并发、重启
 run_server.py   # 服务入口
 run_tests.py    # 测试入口
-demo.sh         # curl 端到端演示
+demo.sh         # 旧功能 curl 端到端演示
+demo_offline.sh # 离线撤回与终端同步 curl 演示（含重启续接）
 ```
 
 ## HTTP API
@@ -89,6 +103,41 @@ demo.sh         # curl 端到端演示
 | POST | `/chapters/{id}/translations/{tr}/reject` | 驳回（`reason`） |
 | GET | `/chapters/{id}/read?language=` | **读者视图**：正文 + 有效已审译段 |
 
+### 离线清单、撤回与终端同步
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/offline/manifests` | **发布完整离线清单**：`product_line` + `entries[]`，每条 `{chapter_id, version?\|revision_id?}`（`version` 即章内原文版本号）；返回带正文快照的清单 |
+| GET | `/offline/manifests?product_line=` | 列出清单发布历史（可按产品线过滤） |
+| GET | `/offline/manifests/{manifest_id}` | 查看某次发布的完整清单（不可变历史） |
+| GET | `/offline/lines/{product_line}/manifest` | 该产品线**当前有效清单**（已过滤永久撤回版） |
+| GET | `/offline/lines/{product_line}/package` | 离线分发包：当前有效清单 + 每版正文 |
+| GET | `/offline/lines/{pl}/chapters/{cid}/versions/{v}/content` | 按章号+版本号从离线分发接口取正文（撤回版 410） |
+| GET | `/offline/editions/{edition_id}/content` | 按稳定章版 ID 取正文（撤回版 410） |
+| POST | `/offline/withdrawals` | **永久撤回章版**：`{product_line?, chapter_id, version?\|revision_id?\|edition_id?, reason?}`；返回本次撤回的受影响终端报告 |
+| POST | `/offline/editions/{edition_id}/withdraw` | 按章版 ID 撤回（body 可带 `reason`） |
+| GET | `/offline/withdrawals` | 撤回事件列表 |
+| GET | `/offline/withdrawals/{withdrawal_id}?status=` | **本次撤回影响报告**：每个受影响终端的 `pending_clear`/`cleared`、暴露单号、回执单号与证据 |
+| POST | `/terminals` | **终端登记**：`{terminal_id, product_line, name?}`；重复登记幂等且不重置进度；同 ID 改登记其他产品线 409 |
+| GET | `/terminals?product_line=` | 终端列表 |
+| GET | `/terminals/{terminal_id}` | 终端详情：确认进度、全部单号、请求记录、回执 |
+| POST | `/terminals/{terminal_id}/pull` | **领单**：`{request_id}` → 单号对账单；同请求号幂等返回原单，变化后 409 `request_expired` |
+| GET | `/terminals/{terminal_id}/pull?request_id=` | 同上（GET 形式，便于简单终端） |
+| POST | `/terminals/{terminal_id}/receipts` | **安装回执**：`{order_no, status?, installed?[], deleted?[]}`；重复回执幂等，乱序不退化进度，跨终端单号 403 |
+| POST | `/orders/{order_no}/receipt` | 回执的另一种路径（body 必须带 `terminal_id`） |
+
+> 为兼容不同客户端的命名习惯，同一能力还注册了别名路由：
+> `POST /manifests`、`POST /offline/publish`、`POST /offline/lists`；
+> `GET /manifests/{id}`、`GET /product-lines/{pl}/manifest`、
+> `GET /offline/product-lines/{pl}/manifest`；
+> `POST /offline/withdraw`、`POST /offline/revocations`、
+> `GET /offline/revocations/{id}`；
+> `/terminal`（单数）系列、`/terminals/{id}/orders`、
+> `/terminals/{id}/ack`、`POST /receipts`。
+> 字段名同时接受 `request_no/request_number/req_id/requestId`、
+> `order_number/order_seq`、`revisionNumber/sourceVersion/revisionId`、
+> `productLine/chapterId` 等 camelCase 变体。
+
 ### 状态码约定
 
 | 状态码 | code | 场景 |
@@ -103,6 +152,13 @@ demo.sh         # curl 端到端演示
 | 409 | `overlapping_translation` | 同语言已审译段重叠，需要显式替代 |
 | 409 | `translation_stale` | 提交译文时区间已被后续改动覆盖 |
 | 404 | `collaboration_disabled` | 章节尚未启用协作校订 |
+| 404 | `terminal_not_found` / `manifest_not_found` / `order_not_found` / `withdrawal_not_found` / `edition_not_found` / `chapter_not_found` / `source_version_not_found` | 离线子系统资源或版本号不存在 |
+| 409 | `duplicate_chapter_in_manifest` | 一份清单里同一章选了多个版本（每章至多一版） |
+| 409 | `product_line_mismatch` | 选稿章号不属于清单产品线，或终端/撤回目标产品线不一致 |
+| 409 | `terminal_line_mismatch` | 同一终端编号试图登记到另一条产品线 |
+| 409 | `edition_withdrawn` | 章版已永久撤回：禁止再发布（409）；经分发下载接口取正文时为 **410** |
+| 409 | `request_expired` | 同 `request_id` 重领时清单状态或终端最新确认已变化；body 带 `expired:true`，需用新请求号 |
+| 403 | `order_terminal_mismatch` | 终端提交了属于其他终端的单号回执（不能代为确认） |
 | 410 | `gone` | 引用断开：撤权、删稿或别名链断裂；**不返回正文**，但带 `explanation` |
 
 ## 关键语义
@@ -263,9 +319,164 @@ demo.sh         # curl 端到端演示
 
 - 启动参数 `--data path/to/state.json` 会在**每次状态变更时**原子写盘
   （临时文件 + `os.replace`），启动时自动载入。重启后可继续读取历史
-  版本、基于旧版本提交改动、审核与发布译文。
+  版本、基于旧版本提交改动、审核与发布译文；离线子系统的清单、撤回黑名单、
+  全局单号序列、终端请求号记录、订单与回执同样落盘，重启后单号接续、
+  原请求号重放/过期判定与撤回报告都与重启前一致。
 - 不传 `--data` 时行为与之前一致（纯内存）。`Store` 也可通过
   `set_persist_path()` + `load()` 在测试中显式开启持久化。
 - 所有领域读写在单个 `RLock` 内完成；「校验 + 生成版本 + 失效译段」
   与「取正文 + 取有效译段」各自是一个不可分割的临界区，因此并发校订、
   审核与读者请求不会漏掉已接纳的改动，也不会把过期译段显示在新正文上。
+  离线侧的「发布校验 + 清单生效」「撤回 + 黑名单 + 状态版本递增」
+  「签发订单 + 记录请求」「回执入账 + 进度更新」也都在同一把锁的单个
+  临界区内完成，撤回与并发领单因此具有线性一致的先后关系。
+
+### 8. 离线清单、错版撤回与终端同步
+
+#### 8.1 选稿与发布
+
+- 产品线沿用章节上的 `product_line` 字符串；发布 body 是一份**完整**清单
+  （不是增量），每个条目用现有章号 `chapter_id` 与原文版本号选稿：
+  `version` 是协作校订版本的章内序号（`GET /chapters/{id}/revisions`
+  里的 `number`），也可以直接给 `revision_id`；章节未启用校订时，
+  当前正文视为第 1 版。
+- 服务端解析到不可变的 `EditRevision` 正文并**快照进清单条目**（条目里
+  同时保留 `revision_id/source_version` 与 `content`）。此后编辑继续
+  校订原文、生成新版本，都不会改变已发布清单的任何正文。
+- 校验：章必须存在；章的 `product_line` 必须等于清单产品线
+  （`product_line_mismatch`）；同一章在一份清单里至多一版
+  （`duplicate_chapter_in_manifest`）；版本号必须存在；已永久撤回的
+  章版不能选入（`edition_withdrawn`）。
+- 普通换版就是发布一份新的完整清单（新的 `manifest_id/version`）；
+  旧版只要没被永久撤回，随时可以在新清单里重新选中发布。
+
+```bash
+curl -X POST http://127.0.0.1:8080/offline/manifests \
+  -H 'Content-Type: application/json' -d '{
+    "product_line": "line-field",
+    "published_by": "publisher",
+    "entries": [
+      {"chapter_id": "c-manual", "version": 1},
+      {"chapter_id": "c-safety", "revision_id": "rev_xxx"}
+    ]}'
+```
+
+#### 8.2 永久撤回与影响报告
+
+```bash
+curl -X POST http://127.0.0.1:8080/offline/withdrawals \
+  -H 'Content-Type: application/json' \
+  -d '{"chapter_id":"c-manual","version":1,"reason":"错版数据"}'
+# -> 200，body 即本次撤回报告（也可用 GET /offline/withdrawals/{id} 复查）
+```
+
+撤回在锁内原子完成：
+
+1. 章版身份 `chapter_id#v<原文版本号>` 进入永久撤回黑名单；
+2. 当前有效清单立即过滤掉该条目（若当前清单选的正是该版，终端下一次
+   领单会收到对该章的**明确删除**；若当前清单已是另一版，则下一单改为
+   下发新版正文做替换）；
+3. 该版此后不能再发布（409 `edition_withdrawn`），离线分发下载接口
+   返回 410 `edition_withdrawn`；重复撤回同一版幂等返回同一份报告；
+4. 清单状态版本 +1，使持有旧请求号的重领判定为过期。
+
+报告只列**领到过涉及该错版的单**的同产品线终端，每行给出：
+
+| 字段 | 含义 |
+| --- | --- |
+| `status` / `status_zh` | `pending_clear`（待清除）/ `cleared`（已清除），另有 `cleared` 布尔与 `state/clearance_state/label` 同义字段 |
+| `exposure_order_nos` | 该终端签出的、安装标记指向被撤回版的单号（含撤回前签出、回执丢失的单） |
+| `receipt_order_nos` | 服务端已收到回执的单号集合（重复/乱序都保留） |
+| `confirmed_order_no` | 已回执最大单号（进度，只增不减） |
+| `clear_evidence_order_nos` | 回执中对本章动作足以排除错版的单号 |
+| `possible_chapter_states` | 与全部回执一致的合法应用历史下，该章可能的版本集合（`<absent>` 表示已删除） |
+| `summary` | `affected_terminals / pending_clear / cleared` 计数 |
+
+**结案标准是保守的**：对每个终端，服务端按「订单动作 + 回执强制应用」
+做集合可达性 DP——终端从空本地开始，按单号递增应用单子序列、可跳过
+中间单；有回执的单视为已强制应用，无回执的单可应用可跳过。只有当
+被撤回版在**所有**与回执一致的可能当前状态中都不可能存在时才判
+`cleared`。因此：
+
+- 只签发了清除单但没有回执 → 仍 `pending_clear`；
+- 收到的是旧单回执，但之后还签出/可能应用过携带错版的新单（例如旧版
+  在普通换版后被重新发布）→ 仍 `pending_clear`；
+- 只有一张更晚的、其动作把该章置为正确版或删除的单被回执，才结案；
+- 别的终端的单号回执对本终端无效（403）。
+
+#### 8.3 终端登记、领单与请求号幂等
+
+```bash
+# 登记（初次本地为空；重复登记同一编号+同一产品线幂等，进度保留）
+curl -X POST .../terminals -d '{"terminal_id":"t-01","product_line":"line-field"}'
+
+# 领单：每次使用新的请求号；断网重试同一请求号必须原样重放
+curl -X POST .../terminals/t-01/pull -d '{"request_id":"req-20261201-001"}'
+```
+
+领单响应（单号是全局递增整数，对同一终端的签出序列严格递增）：
+
+```json
+{
+  "order_no": 7, "order_id": "ord-7", "terminal_id": "t-01",
+  "request_id": "req-...", "state_version": 3,
+  "manifest_id": "mf_...", "fingerprint": "3:2", "replayed": false,
+  "installs": [
+    {"chapter_id": "c-manual", "version": 2, "revision_id": "rev_...",
+     "edition_key": "c-manual#v2", "content": "……正确正文……",
+     "content_omitted": false}
+  ],
+  "deletes": ["c-old"],
+  "protocol": "manual-offline-order/v1"
+}
+```
+
+服务端在签发每一单时，先对该终端的**全部可能安装状态**做推理，再生成
+这一张「原子对账单」，保证终端无论跳过了哪些中间单、当前处于哪种与
+回执一致的状态，只要原子应用本单，结果就恰好等于当前清单：
+
+- 清单中的每章：若该章在所有可能状态里都已是目标版
+  （`possible == {目标 edition_key}`），条目不重发正文
+  （`content: null, content_omitted: true`，终端本地必有该正文，
+  只核对版本标记）；否则携带完整快照正文，终端以「新装版替换同章旧版」
+  原子覆盖；
+- 已移出清单的章：只要在任一可能状态中仍存在，就必须出现在
+  `deletes`；在所有可能状态中都已不存在则不重复删除；
+- 新请求号总是签发新单号；同一 `request_id` 重领时，指纹
+  `清单状态版本:终端最新确认单号` 未变 → 返回**原单**（`replayed:true`，
+  单号与载荷逐字段一致）；清单发布/撤回或确认进度变化 → 409
+  `request_expired`（body 带 `expired:true` 与两个指纹），终端换用
+  新请求号继续；已签发的旧单永远可以迟交回执。
+
+#### 8.4 回执与终端侧应用协议
+
+```bash
+curl -X POST .../terminals/t-01/receipts -d '{"order_no": 7}'
+# 可选：{"status":"installed","installed":[{"chapter_id":"c-manual","version":2}],
+#        "deleted":["c-old"],"note":"离线安装完成"}
+```
+
+- 回执按 `(terminal_id, order_no)` 入账；重复回执返回
+  `duplicate:true` 且不改变进度；乱序回执（先高单号后低单号）照常
+  记录，`confirmed_order_no` 取最大值，绝不倒退；
+- 单号属于其他终端时返回 403 `order_terminal_mismatch`；未知单号 404；
+- 终端侧约定：拉到单后仅当 `order_no > 本地已装单号` 时原子应用
+  （先按 `installs` 替换/写入同章版本，再按 `deletes` 删除），随后提交
+  回执；因此跳过中间单、回执丢失后迟交、响应丢失后用同一请求号重领都
+  能收敛。`tests/test_offline_http.py` 里的 `SimTerminal` 就是按这套
+  协议实现的可复跑参考终端。
+
+#### 8.5 并发与重启
+
+- 撤回与领单共用 Store 的 `RLock` 临界区：撤回报告记录
+  `order_seq_at_withdrawal`（撤回临界区结束时的全局单号）。测试断言
+  所有携带被撤回版标记的订单号都不大于该序号，而该序号之后签发的单
+  绝不可能携带错版正文——即「撤回前签出的单计入可能持有范围，撤回后
+  签出的单不带错版」；
+- `--data` 持久化覆盖离线全部状态（见第 7 节）。`demo_offline.sh`
+  在流程中途 `kill` 并以同一状态文件重启，演示单号从 5 续到 6、撤回
+  报告与已清除状态保持、旧请求号按变化后的指纹正确过期、撤回黑名单
+  仍然拦截发布；
+- 复跑：`python3 -I run_tests.py`（新增 41 个离线测试，全量 149 个），
+  或单独运行 `python3 -I -m unittest` 配合项目根 `sys.path`，
+  推荐直接用 `python3 -I run_tests.py`。
